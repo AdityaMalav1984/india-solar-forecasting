@@ -6,7 +6,7 @@ The framework fuses **Grid-India (POSOCO)** generation data with **NASA POWER** 
 
 ---
 
-## 📊 Key Results & Scientific Contributions
+## Key Results & Scientific Contributions
 
 1. **The "Horizon Paradox"**: Our ablation study reveals that adding exogenous weather features actually *degrades* short-horizon (1h) forecasts due to feature noise, but significantly *improves* long-horizon (24h) forecasts.
 2. **Probabilistic Forecasting**: We implement a Temporal Fusion Transformer (TFT) that outputs P10/P50/P90 quantiles. The TFT reduces **Ramp-Rate Error (RRE) by ~16%** compared to LightGBM, which is critical for grid stability during morning/evening ramps.
@@ -37,7 +37,7 @@ The framework fuses **Grid-India (POSOCO)** generation data with **NASA POWER** 
 
 ---
 
-## 🖼️ Interpretability & Feature Importance
+## Interpretability & Feature Importance
 
 ### 1. SHAP Values (LightGBM)
 The SHAP plots below show exactly *why* the tree model makes its predictions. 
@@ -76,7 +76,7 @@ The TFT natively separates *known future inputs* (weather, time) from *past-only
 
 ---
 
-## 📂 Repository Structure
+## Repository Structure
 
 ```text
 india-solar-forecasting/
@@ -96,14 +96,14 @@ india-solar-forecasting/
 ```
 
 
-How to Run the Pipeline
+## How to Run the Pipeline
 1. Install dependencies:
-
-bash
+```bash
 pip install -r requirements.txt
-2. Run the data pipeline:
+```
 
-bash
+2. Run the data pipeline:
+```bash
 # Pulls NASA POWER weather (takes ~10 mins first time, cached after)
 python -m src.fetch_nasa_power
 
@@ -112,9 +112,10 @@ python -m src.align_datasets
 
 # Generates physics and lag features
 python -m src.engineer_features
-3. Run Models & Experiments:
+```
 
-bash
+3. Run Models & Experiments:
+```bash
 # Trains LightGBM baselines and generates SHAP plots
 python -m src.train_baselines
 
@@ -123,3 +124,4 @@ python -m src.run_ablation
 
 # Trains the Temporal Fusion Transformer (requires PyTorch)
 python -m src.train_tft
+```
