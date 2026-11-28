@@ -1,0 +1,4 @@
+Model,Target,Horizon_h,RMSE,MAE,nRMSE_%,R2,RRE,Skill_Score,Pinball_Loss,PICP_80_%,MPIW
+TFT_Quantile,solar_cuf,1,0.091,0.0281,9.1,0.9426,0.0123,,0.0107,69.12,0.0434
+TFT_Quantile,solar_cuf,6,0.0912,0.0274,9.12,0.9424,0.0121,,0.0104,65.48,0.0419
+TFT_Quantile,solar_cuf,24,0.0908,0.0265,9.08,0.9427,0.0122,,0.0102,67.73,0.0414

@@ -1,0 +1,49 @@
+Regime,N_Hours,RMSE,MAE,nRMSE_%,RRE,Skill_Score,R2,Model,Target,Horizon_h
+Overall,4200,0.0919,0.0254,9.19,0.0116,0.0,0.9414,Persistence_24h,solar_cuf,1
+Winter (Dec-Feb),1416,0.0405,0.0194,4.05,0.0114,0.0,0.9886,Persistence_24h,solar_cuf,1
+Summer (Mar-May),2208,0.1188,0.0287,11.88,0.0106,0.0,0.9055,Persistence_24h,solar_cuf,1
+Monsoon (Jun-Sep),576,0.058,0.0273,5.8,0.0163,0.0,0.9717,Persistence_24h,solar_cuf,1
+Overall,4200,0.0885,0.0242,8.85,0.0153,0.037,0.9456,LightGBM,solar_cuf,1
+Winter (Dec-Feb),1416,0.0283,0.0152,2.83,0.0146,0.3027,0.9945,LightGBM,solar_cuf,1
+Summer (Mar-May),2208,0.118,0.0308,11.8,0.0151,0.0068,0.9068,LightGBM,solar_cuf,1
+Monsoon (Jun-Sep),576,0.0413,0.021,4.13,0.018,0.2872,0.9856,LightGBM,solar_cuf,1
+Overall,4200,0.0919,0.0254,9.19,0.0116,0.0,0.9414,Persistence_24h,solar_cuf,6
+Winter (Dec-Feb),1416,0.0405,0.0194,4.05,0.0114,0.0,0.9886,Persistence_24h,solar_cuf,6
+Summer (Mar-May),2208,0.1188,0.0287,11.88,0.0106,0.0,0.9055,Persistence_24h,solar_cuf,6
+Monsoon (Jun-Sep),576,0.058,0.0273,5.8,0.0163,0.0,0.9717,Persistence_24h,solar_cuf,6
+Overall,4200,0.0921,0.0281,9.21,0.0139,-0.003,0.941,LightGBM,solar_cuf,6
+Winter (Dec-Feb),1416,0.0386,0.0208,3.86,0.0136,0.0489,0.9897,LightGBM,solar_cuf,6
+Summer (Mar-May),2208,0.1205,0.0327,12.05,0.0132,-0.0145,0.9028,LightGBM,solar_cuf,6
+Monsoon (Jun-Sep),576,0.0505,0.0285,5.05,0.0174,0.1297,0.9785,LightGBM,solar_cuf,6
+Overall,4200,0.0919,0.0254,9.19,0.0116,0.0,0.9414,Persistence_24h,solar_cuf,24
+Winter (Dec-Feb),1416,0.0405,0.0194,4.05,0.0114,0.0,0.9886,Persistence_24h,solar_cuf,24
+Summer (Mar-May),2208,0.1188,0.0287,11.88,0.0106,0.0,0.9055,Persistence_24h,solar_cuf,24
+Monsoon (Jun-Sep),576,0.058,0.0273,5.8,0.0163,0.0,0.9717,Persistence_24h,solar_cuf,24
+Overall,4200,0.0909,0.0261,9.09,0.0145,0.0105,0.9426,LightGBM,solar_cuf,24
+Winter (Dec-Feb),1416,0.0337,0.0185,3.37,0.0136,0.168,0.9921,LightGBM,solar_cuf,24
+Summer (Mar-May),2208,0.1205,0.0319,12.05,0.0148,-0.0145,0.9028,LightGBM,solar_cuf,24
+Monsoon (Jun-Sep),576,0.0417,0.0222,4.17,0.016,0.2807,0.9853,LightGBM,solar_cuf,24
+Overall,4200,10466.0383,6556.7298,6.21,1704.8793,0.0,0.7751,Persistence_24h,net_load_mw,1
+Winter (Dec-Feb),1416,9168.3398,5576.4794,5.44,1637.4226,0.0,0.7421,Persistence_24h,net_load_mw,1
+Summer (Mar-May),2208,11631.543,7247.1086,6.9,1749.6226,0.0,0.7421,Persistence_24h,net_load_mw,1
+Monsoon (Jun-Sep),576,8570.1931,6320.0601,5.08,1704.5296,0.0,0.8582,Persistence_24h,net_load_mw,1
+Overall,4200,8817.9619,6809.4456,5.23,3913.8504,0.1575,0.8404,LightGBM,net_load_mw,1
+Winter (Dec-Feb),1416,8984.5072,6893.3441,5.33,4627.2115,0.0201,0.7523,LightGBM,net_load_mw,1
+Summer (Mar-May),2208,8698.3724,6702.9364,5.16,3672.3386,0.2522,0.8558,LightGBM,net_load_mw,1
+Monsoon (Jun-Sep),576,8859.8899,7011.4803,5.25,3090.1301,-0.0338,0.8484,LightGBM,net_load_mw,1
+Overall,4200,10466.0383,6556.7298,6.21,1704.8793,0.0,0.7751,Persistence_24h,net_load_mw,6
+Winter (Dec-Feb),1416,9168.3398,5576.4794,5.44,1637.4226,0.0,0.7421,Persistence_24h,net_load_mw,6
+Summer (Mar-May),2208,11631.543,7247.1086,6.9,1749.6226,0.0,0.7421,Persistence_24h,net_load_mw,6
+Monsoon (Jun-Sep),576,8570.1931,6320.0601,5.08,1704.5296,0.0,0.8582,Persistence_24h,net_load_mw,6
+Overall,4200,15846.7664,13078.7299,9.4,4619.0218,-0.5141,0.4844,LightGBM,net_load_mw,6
+Winter (Dec-Feb),1416,13360.9558,10839.1371,7.92,4421.0135,-0.4573,0.4523,LightGBM,net_load_mw,6
+Summer (Mar-May),2208,17196.9015,14385.0826,10.2,4868.5615,-0.4785,0.4362,LightGBM,net_load_mw,6
+Monsoon (Jun-Sep),576,16080.6989,13576.7105,9.54,4145.3449,-0.8764,0.5007,LightGBM,net_load_mw,6
+Overall,4200,10466.0383,6556.7298,6.21,1704.8793,0.0,0.7751,Persistence_24h,net_load_mw,24
+Winter (Dec-Feb),1416,9168.3398,5576.4794,5.44,1637.4226,0.0,0.7421,Persistence_24h,net_load_mw,24
+Summer (Mar-May),2208,11631.543,7247.1086,6.9,1749.6226,0.0,0.7421,Persistence_24h,net_load_mw,24
+Monsoon (Jun-Sep),576,8570.1931,6320.0601,5.08,1704.5296,0.0,0.8582,Persistence_24h,net_load_mw,24
+Overall,4200,10207.6591,6942.7192,6.05,2860.6088,0.0247,0.7861,LightGBM,net_load_mw,24
+Winter (Dec-Feb),1416,8022.0686,5402.4238,4.76,2946.793,0.125,0.8025,LightGBM,net_load_mw,24
+Summer (Mar-May),2208,11573.9103,7843.9701,6.86,2839.9356,0.005,0.7446,LightGBM,net_load_mw,24
+Monsoon (Jun-Sep),576,9384.3726,7274.4838,5.57,2733.6774,-0.095,0.83,LightGBM,net_load_mw,24
