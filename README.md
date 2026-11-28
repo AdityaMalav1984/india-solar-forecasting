@@ -6,6 +6,39 @@ The framework fuses **Grid-India (POSOCO)** generation data with **NASA POWER** 
 
 ---
 
+## 📊 Datasets Used
+
+### 1. Grid-India (POSOCO) Power System Data
+* **Source:** Mendeley Data (`DOI: 10.17632/y58jknpgs8.2`)
+* **Time Span:** September 2021 – June 2025
+* **Resolution:** The raw data contains a mix of **5-minute** (2021-2022) and **10-second** (2023) SCADA resolution. The pipeline mathematically resamples all data to strict **hourly** intervals to match the weather data.
+* **Variables Extracted:**
+  * `NLDC_DEMAND|P` (Total India Demand in MW)
+  * `ALL_IND_SOLAR|P` (Total India Solar Generation in MW)
+  * `ALL_INDIA_WIND|P` (Total India Wind Generation in MW)
+* **Derived Targets:** 
+  * **`net_load_mw`**: `Demand - Solar` (representing the residual load the grid must manage).
+  * **`solar_cuf`**: Solar Generation normalized by a 30-day trailing 99th-percentile capacity proxy. This solves the non-stationarity problem of India's rapidly expanding solar capacity (2021–2025).
+
+### 2. NASA POWER Hourly Satellite Weather Data
+* **Source:** NASA POWER Hourly Point API (`community=RE`)
+* **Time Span:** September 2021 – June 2025
+* **Spatial Fusion:** Because Grid-India aggregates generation at the national level, weather is pulled from **5 major utility-scale solar hubs** and combined using a capacity-weighted spatial average:
+  * **Bhadla Solar Park, Rajasthan** (30% weight)
+  * **Khavda Solar Park, Gujarat** (25% weight)
+  * **Pavagada Solar Park, Karnataka** (20% weight)
+  * **Rewa Ultra Mega Solar, MP** (12% weight)
+  * **Kurnool Solar Park, AP** (13% weight)
+* **Variables Extracted:**
+  * `ALLSKY_SFC_SW_DWN` (All-sky surface shortwave irradiance)
+  * `CLRSKY_SFC_SW_DWN` (Clear-sky irradiance)
+  * `ALLSKY_KT` (Clearness index)
+  * `SZA` (Solar Zenith Angle)
+  * `T2M` (Temperature at 2m), `RH2M` (Relative Humidity), `WS10M` (Wind Speed), `PRECTOTCORR` (Precipitation)
+* **Alignment:** NASA data is fetched in UTC and shifted by `+05:30` to synchronize perfectly with Grid-India's IST timestamps. Missing nighttime irradiance `-999` values are correctly filled as `0.0`.
+
+---
+
 ## Key Results & Scientific Contributions
 
 1. **The "Horizon Paradox"**: Our ablation study reveals that adding exogenous weather features actually *degrades* short-horizon (1h) forecasts due to feature noise, but significantly *improves* long-horizon (24h) forecasts.
