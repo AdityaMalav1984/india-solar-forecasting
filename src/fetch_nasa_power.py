@@ -12,7 +12,6 @@ API_URL = "https://power.larc.nasa.gov/api/temporal/hourly/point"
 
 
 def _chunk_by_year(start: str, end: str):
-    """Splits the date range into 1-year chunks to prevent API timeouts."""
     for y in range(int(start[:4]), int(end[:4]) + 1):
         cs = max(start, f"{y}0101")
         ce = min(end,   f"{y}1231")
@@ -21,7 +20,6 @@ def _chunk_by_year(start: str, end: str):
 
 
 def _fetch_one(start, end, lat, lon, cache_path):
-    """Fetches API data, utilizing local cache if available."""
     if cache_path.exists():
         return json.loads(cache_path.read_text())
 
@@ -57,16 +55,16 @@ def fetch_hub_weather(name: str, lat: float, lon: float) -> pd.DataFrame:
         data = payload["properties"]["parameter"]
         df = pd.DataFrame(data)
         
-        # Convert UTC -> IST, hour-beginning IST (floor)
+        # Keep in UTC (naive), align to IST later in align_datasets
         df.index = pd.to_datetime(df.index, format="%Y%m%d%H", utc=True)
-        # Keep in UTC. We will align intervals explicitly in align_datasets.py
         df.index = df.index.tz_localize(None)
         df.index.name = "timestamp"
         frames.append(df)
 
     out = pd.concat(frames).sort_index()
-    # Replace NASA's missing value sentinel (-999) with NaN
-    out = out.replace(-999.0, np.nan).interpolate(method="time", limit=3)
+    out = out.replace(-999.0, np.nan)
+    # FIX: Strictly causal forward fill, no interpolation
+    out = out.ffill(limit=3)
     out = out[~out.index.duplicated(keep="first")]
     return out
 
@@ -79,24 +77,21 @@ def build_weighted_weather():
         df = fetch_hub_weather(name, info["lat"], info["lon"])
         hub_dfs[name] = df
         df.to_parquet(PROCESSED_DIR / f"weather_{name}.parquet")
-        time.sleep(1.0)  # Polite API rate limit
+        time.sleep(1.0)
 
-    # Compute capacity-weighted spatial average
     idx = hub_dfs[next(iter(hub_dfs))].index
     weighted = pd.DataFrame(0.0, index=idx, columns=NASA_PARAMS)
     
     for name, info in SOLAR_HUBS.items():
         weighted += hub_dfs[name].reindex(idx) * info["weight"]
 
-    # Keep individual hub irradiance for downstream SHAP / VSN interpretability
     for name, df in hub_dfs.items():
         weighted[f"ghi_{name}"] = df["ALLSKY_SFC_SW_DWN"].reindex(idx)
 
-    out = PROCESSED_DIR / "nasa_power_weighted_ist.parquet"
+    out = PROCESSED_DIR / "nasa_power_weighted_utc.parquet" # Renamed to UTC
     weighted.to_parquet(out)
     print(f"\nSaved weighted weather dataset to {out}")
     print(f"Shape: {weighted.shape} | Range: {weighted.index.min()} to {weighted.index.max()}")
-
 
 if __name__ == "__main__":
     build_weighted_weather()
