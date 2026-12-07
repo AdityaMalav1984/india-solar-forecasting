@@ -55,10 +55,9 @@ def engineer_features():
     in_holidays = holidays.India(years=range(2021, 2027))
     df["is_indian_holiday"] = pd.Index(df.index.date).isin(in_holidays.keys()).astype(int)
 
-    # --- DO NOT DROP ROWS HERE. Keep strict hourly index for shifting. ---
     out_path = PROCESSED_DIR / "model_ready_dataset.parquet"
     df.to_parquet(out_path)
-    print(f"\n✅ Feature-engineered dataset saved | Shape: {df.shape} (NaNs preserved for index continuity)")
+    print(f"\n✅ Feature-engineered dataset saved | Shape: {df.shape}")
 
 if __name__ == "__main__":
     engineer_features()

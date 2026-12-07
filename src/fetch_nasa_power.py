@@ -53,7 +53,7 @@ def fetch_hub_weather(name: str, lat: float, lon: float) -> pd.DataFrame:
     out = pd.concat(frames).sort_index()
     out = out.replace(-999.0, np.nan)
     
-    # --- FIX: Only fill non-radiation columns ---
+    # Only fill non-radiation columns here
     radiation_cols = ["ALLSKY_SFC_SW_DWN", "CLRSKY_SFC_SW_DWN", "ALLSKY_KT"]
     other_cols = [c for c in out.columns if c not in radiation_cols]
     out[other_cols] = out[other_cols].ffill(limit=3)
@@ -71,11 +71,18 @@ def build_weighted_weather():
         time.sleep(1.0)
 
     idx = hub_dfs[next(iter(hub_dfs))].index
-    weighted = pd.DataFrame(0.0, index=idx, columns=NASA_PARAMS)
+    
+    # ISSUE A FIX: True weighted average (ignoring NaNs)
+    weighted_sum = pd.DataFrame(0.0, index=idx, columns=NASA_PARAMS)
+    weight_sum = pd.DataFrame(0.0, index=idx, columns=NASA_PARAMS)
+    
     for name, info in SOLAR_HUBS.items():
-        # Reindex and fill NaN with 0 for the weighted sum temporarily
-        temp = hub_dfs[name].reindex(idx).fillna(0.0)
-        weighted += temp * info["weight"]
+        df_hub = hub_dfs[name].reindex(idx)
+        valid = df_hub.notna()
+        weighted_sum += df_hub.fillna(0.0) * info["weight"]
+        weight_sum += valid * info["weight"]
+        
+    weighted = weighted_sum / weight_sum.replace(0, np.nan)
 
     for name, df in hub_dfs.items():
         weighted[f"ghi_{name}"] = df["ALLSKY_SFC_SW_DWN"].reindex(idx)

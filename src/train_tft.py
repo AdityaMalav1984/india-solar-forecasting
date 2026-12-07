@@ -27,13 +27,16 @@ def _pinball(y, p, q):
 
 def prepare_df(df):
     df = df.sort_index().copy()
-    # Drop NaNs here so PyTorch Forecasting doesn't crash on inputs
     df = df.dropna().copy()
     
+    # ISSUE C FIX: Create contiguous sequences (group_id)
+    df["seq_id"] = (df.index.to_series().diff() != pd.Timedelta(hours=1)).cumsum()
+    df["group_id"] = "grid_" + df["seq_id"].astype(str)
+    df.drop(columns=["seq_id"], inplace=True)
+    
     df["timestamp"] = df.index
-    # Build time_idx based on actual hours elapsed from start
     df["time_idx"] = ((df.index - df.index.min()).total_seconds() // 3600).astype(int)
-    df["group_id"] = "india_grid"
+    
     for c in ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]:
         df[c] = df[c].astype(int).astype(str)
     return df.reset_index(drop=True)
@@ -59,7 +62,7 @@ def build_dataloaders(df):
         time_varying_unknown_reals=unk_real,
         target_normalizer=GroupNormalizer(groups=["group_id"], transformation=None),
         add_relative_time_idx=True, add_target_scales=True, add_encoder_length=True,
-        allow_missing_timesteps=True # IMPORTANT: Handle gaps
+        allow_missing_timesteps=False # Guaranteed by group_id
     )
     
     val_ds = TimeSeriesDataSet.from_dataset(train_ds, df[(df.time_idx > tr_cut - ENCODER_LEN) & (df.time_idx <= va_cut)], predict=False, stop_randomization=True)

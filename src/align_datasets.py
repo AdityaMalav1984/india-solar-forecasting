@@ -44,25 +44,25 @@ def align_and_clean():
     grid["solar_mw"] = grid["solar_mw"].clip(lower=0.0)
     
     hourly = grid.resample("h", label="left", closed="left").mean()
-    hourly = hourly.asfreq("h") # Insert NaNs for missing hours
-    
+    hourly = hourly.asfreq("h") 
     for c in ["solar_mw", "wind_mw", "demand_mw"]:
         hourly[c] = hourly[c].ffill(limit=3) 
     
     weather = pd.read_parquet(PROCESSED_DIR / "nasa_power_weighted_utc.parquet")
-    weather.index = weather.index.tz_localize("UTC").tz_convert("Asia/Kolkata").tz_localize(None)
-    weather.index = (weather.index + pd.Timedelta(minutes=30)).floor("h")
+    
+    # ISSUE B FIX: Interval-overlap weighted resampling
+    # Convert to IST, upsample to 15 mins, then average back to 1h
+    weather_ist = weather.tz_localize("UTC").tz_convert("Asia/Kolkata").tz_localize(None)
+    weather_15 = weather_ist.resample("15min").ffill()
+    weather_hourly = weather_15.resample("h").mean()
         
-    merged = hourly.join(weather, how="inner")
+    merged = hourly.join(weather_hourly, how="inner")
     
     gaps = merged.index.to_series().diff().dropna()
     if (gaps != pd.Timedelta(hours=1)).any():
-        print(f"  - Warning: Found {(gaps != pd.Timedelta(hours=1)).sum()} gaps in merged index.")
-        print("  - Enforcing strict hourly continuity (Do NOT drop rows).")
         merged = merged.asfreq("h")
     
     merged["net_load_mw"] = merged["demand_mw"] - merged["solar_mw"] - merged["wind_mw"]
-    
     merged["solar_cap_proxy"] = (
         merged["solar_mw"].rolling("30D", min_periods=168).quantile(0.99).shift(1)
     )
