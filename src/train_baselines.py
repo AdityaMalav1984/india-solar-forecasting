@@ -1,4 +1,4 @@
-"""LightGBM + separate Persistence and Seasonal-Naive baselines."""
+"""LightGBM baselines with strict preflight and correct normalization."""
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
@@ -24,36 +24,37 @@ ORACLE_FUTURE_FEATURES = [
     "T2M", "RH2M", "WS10M", "PRECTOTCORR",
     "ghi_bhadla_rj", "ghi_khavda_gj", "ghi_pavagada_ka",
     "ghi_rewa_mp", "ghi_kurnool_ap",
-    "cloud_attenuation_ratio", "pv_temperature_proxy_c", "is_daylight",
+    "cloud_attenuation_ratio", "pv_temperature_proxy_c",
+    "is_daylight", "daylight_fraction",
     "hour_sin", "hour_cos", "doy_sin", "doy_cos",
     "indian_season", "is_sunday", "is_indian_holiday",
 ]
+# NOTE: solar_cap_proxy is intentionally NOT in future features (leakage)
 
 
 def prepare_horizon_data(df, target, h):
-    """Origin-aligned target for NGI; raw target for net load."""
     X_past = df[PAST_FEATURES]
     X_future = df[ORACLE_FUTURE_FEATURES].shift(-h)
     data = pd.concat([X_past, X_future], axis=1)
 
     if target == "solar_ngi":
-        # Origin-aligned: numerator at t+h, denominator (capacity proxy) at t
+        # Origin-aligned: numerator at t+h, denominator at t
         data["y_true"] = (
             df["solar_mw"].shift(-h) / (df["solar_cap_proxy"] + 1e-6)
         ).clip(0, 1.05)
-        # Persistence: last observed NGI at origin (= last solar_mw / cap_proxy at t)
-        data["y_persist"] = (df["solar_mw"] / (df["solar_cap_proxy"] + 1e-6)).clip(0, 1.05)
-        # Seasonal-naive: same hour yesterday relative to target
+        data["y_persist"] = (
+            df["solar_mw"] / (df["solar_cap_proxy"] + 1e-6)
+        ).clip(0, 1.05)
         data["y_snaive"] = (
             df["solar_mw"].shift(24 - h) / (df["solar_cap_proxy"] + 1e-6)
         ).clip(0, 1.05)
     else:
-        data["y_true"]   = df[target].shift(-h)
-        data["y_persist"] = df[target]                       # last observation
+        data["y_true"]    = df[target].shift(-h)
+        data["y_persist"] = df[target]
         data["y_snaive"]  = df[target].shift(24 - h)
 
     data["target_season"]   = df["indian_season"].shift(-h)
-    data["target_daylight"] = df["is_daylight"].shift(-h)
+    data["target_dark"]     = df["all_hubs_dark"].shift(-h)  # Physical zero constraint
     data["target_time"]     = data.index + pd.Timedelta(hours=h)
     return data.dropna()
 
@@ -80,7 +81,6 @@ def run_baselines():
     df = pd.read_parquet(PROCESSED_DIR / "model_ready_dataset.parquet")
     feats = PAST_FEATURES + ORACLE_FUTURE_FEATURES
     assert_features_present(df, feats)
-
     summaries, regimes = [], []
 
     for target in TARGETS:
@@ -90,20 +90,18 @@ def run_baselines():
             tr, va, te = split_by_target_time(h_df)
             assert_splits_nonempty(tr, va, te)
 
-            norm = 1.0 if target == "solar_ngi" else float(tr["y_true"].mean())
+            # nRMSE normalization: mean(|training target|)
+            norm = 1.0 if target == "solar_ngi" else float(tr["y_true"].abs().mean())
 
-            # Baselines: evaluate each separately, no self-skill
-            for baseline_name, col in [("Persistence", "y_persist"), ("Seasonal_Naive", "y_snaive")]:
-                b_df = evaluate_by_regime(
+            # Standalone baselines (no self-skill)
+            for name, col in [("Persistence", "y_persist"), ("Seasonal_Naive", "y_snaive")]:
+                b = evaluate_by_regime(
                     te.y_true.values, te[col].values, te.target_season.values,
-                    y_persist=None, norm_factor=norm, index=te.index
+                    y_persist=None, norm_factor=norm, index=te.index,
                 )
-                b_df["Model"] = baseline_name
-                b_df["Target"] = target
-                b_df["Horizon_h"] = h
-                regimes.append(b_df)
+                b["Model"] = name; b["Target"] = target; b["Horizon_h"] = h
+                regimes.append(b)
 
-            # LightGBM
             model = lgb.LGBMRegressor(
                 objective="regression", n_estimators=2000, learning_rate=0.03,
                 num_leaves=63, colsample_bytree=0.8, subsample=0.8, subsample_freq=1,
@@ -118,28 +116,27 @@ def run_baselines():
             preds = model.predict(te[feats])
             if target == "solar_ngi":
                 preds = np.clip(preds, 0, 1.05)
-                preds = np.where(te.target_daylight.values == 0, 0.0, preds)
+                # Physical zero constraint: use all_hubs_dark (not is_daylight)
+                preds = np.where(te.target_dark.values == 1, 0.0, preds)
 
             l_df = evaluate_by_regime(
                 te.y_true.values, preds, te.target_season.values,
-                y_persist=te.y_persist.values, norm_factor=norm, index=te.index
+                y_persist=te.y_persist.values, norm_factor=norm, index=te.index,
             )
-            l_df["Model"] = "LightGBM"
-            l_df["Target"] = target
-            l_df["Horizon_h"] = h
+            l_df["Model"] = "LightGBM"; l_df["Target"] = target; l_df["Horizon_h"] = h
             regimes.append(l_df)
 
-            overall = l_df[l_df.Regime == "Overall"].iloc[0]
-            print(f"  LightGBM: RMSE={overall.RMSE} nRMSE={overall['nRMSE_%']}% "
-                  f"RRE={overall.RRE} Skill={overall.Skill_Score} N={overall.N}")
-            summaries.append(overall)
+            ov = l_df[l_df.Regime == "Overall"].iloc[0]
+            print(f"  RMSE={ov.RMSE} nRMSE={ov['nRMSE_%']}% RRE={ov.RRE} "
+                  f"Skill={ov.Skill_Score} N={ov.N}")
+            summaries.append(ov)
 
             model.booster_.save_model(str(MODELS_DIR / f"lgbm_{target}_h{h}.txt"))
             _shap_plot(model, te[feats], target, h)
 
     pd.DataFrame(summaries).to_csv(RESULTS_DIR / "baseline_summary.csv", index=False)
     pd.concat(regimes, ignore_index=True).to_csv(RESULTS_DIR / "regime_breakdown.csv", index=False)
-    print(f"\n✅ Results saved to {RESULTS_DIR}")
+    print(f"\n✅ Saved to {RESULTS_DIR}")
 
 
 if __name__ == "__main__":

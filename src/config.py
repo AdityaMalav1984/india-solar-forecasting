@@ -27,13 +27,15 @@ NASA_PARAMS = [
     "ALLSKY_SFC_SW_DWN", "CLRSKY_SFC_SW_DWN", "ALLSKY_KT",
     "T2M", "RH2M", "WS10M", "PRECTOTCORR",
 ]
-
 NASA_RADIATION_COLS = ["ALLSKY_SFC_SW_DWN", "CLRSKY_SFC_SW_DWN", "ALLSKY_KT"]
 
-# Documented imputation policy (hours)
-MAX_TARGET_GAP_HOURS = 0     # Never fill targets
-MAX_WEATHER_GAP_HOURS = 3    # Bounded ffill for covariates only
-MIN_HOURLY_COVERAGE = 0.80   # Require 48/60 min coverage for hourly value
+# Imputation policy
+MAX_WEATHER_GAP_HOURS = 3
+MIN_HOURLY_COVERAGE = 0.80
+MIN_HOURLY_MINUTES_VALID = 48
+
+# Source-frequency-aware resampling thresholds (minutes)
+SOURCE_FREQ_HOURLY_THRESHOLD_MIN = 45  # >=45min → treat as already hourly
 
 RANDOM_SEED = 42
 PYTHON_MIN_VERSION = (3, 10)

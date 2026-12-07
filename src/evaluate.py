@@ -1,4 +1,4 @@
-"""Metrics with strict input validation and timestamp-aware RRE."""
+"""Strict metrics with quantile validation."""
 import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_absolute_error, root_mean_squared_error, r2_score
@@ -18,7 +18,7 @@ def _rre_on_mask(y_true, y_pred, mask, index=None):
     valid = mask[1:] & mask[:-1]
     if index is not None:
         time_diffs = np.diff(index)
-        valid &= (time_diffs == pd.Timedelta(hours=1))
+        valid = valid & (time_diffs == pd.Timedelta(hours=1))
     if valid.sum() == 0:
         return np.nan
     return float(np.mean(np.abs(tr[valid] - pr[valid])))
@@ -48,8 +48,8 @@ def compute_metrics(y_true, y_pred, y_persist=None, norm_factor=None, mask=None,
     y_tm = y_true[mask]; y_pm = y_pred[mask]
 
     rmse = float(root_mean_squared_error(y_tm, y_pm))
-    mae  = float(mean_absolute_error(y_tm, y_pm))
-    r2   = float(r2_score(y_tm, y_pm))
+    mae = float(mean_absolute_error(y_tm, y_pm))
+    r2 = float(r2_score(y_tm, y_pm)) if len(y_tm) > 1 else np.nan
 
     if norm_factor is None:
         norm_factor = float(np.mean(np.abs(y_tm)) + 1e-6)
@@ -61,8 +61,7 @@ def compute_metrics(y_true, y_pred, y_persist=None, norm_factor=None, mask=None,
     skill = np.nan
     if y_persist is not None:
         y_persist = np.asarray(y_persist, dtype=float)
-        y_pm_persist = y_persist[mask]
-        rp = float(root_mean_squared_error(y_tm, y_pm_persist))
+        rp = float(root_mean_squared_error(y_tm, y_persist[mask]))
         if rp > 0:
             skill = float(1.0 - rmse / rp)
 
@@ -99,26 +98,30 @@ def evaluate_by_regime(y_true, y_pred, seasons, y_persist=None, norm_factor=None
 
 
 def compute_quantile_metrics(y_true, p10, p50, p90):
-    """Probabilistic metrics for TFT."""
-    y_true = np.asarray(y_true, dtype=float)
-    p10, p50, p90 = (np.asarray(x, dtype=float) for x in (p10, p50, p90))
-    if not np.all(np.isfinite(y_true)):
-        raise ValueError("Non-finite y_true in quantile metrics")
+    """Strict validation for probabilistic metrics."""
+    arrays = [np.asarray(x, dtype=float) for x in (y_true, p10, p50, p90)]
+    lengths = {len(a) for a in arrays}
+    if len(lengths) != 1:
+        raise ValueError(f"Quantile length mismatch: {lengths}")
+    if len(arrays[0]) == 0:
+        raise ValueError("Empty quantile arrays")
+    for name, a in zip(["y_true", "p10", "p50", "p90"], arrays):
+        if not np.all(np.isfinite(a)):
+            raise ValueError(f"Non-finite values in {name}")
+
+    y, p10_, p50_, p90_ = arrays
 
     def pinball(y, p, q):
         d = y - p
         return float(np.mean(np.maximum(q * d, (q - 1.0) * d)))
 
-    picp = float(np.mean((y_true >= p10) & (y_true <= p90)) * 100)
-    mpiw = float(np.mean(p90 - p10))
-    pinball_avg = float(np.mean([pinball(y_true, p10, .1),
-                                 pinball(y_true, p50, .5),
-                                 pinball(y_true, p90, .9)]))
-    crossing = float(np.mean((p10 > p90) | (p10 > p50) | (p50 > p90)) * 100)
     return {
-        "Pinball_Loss": round(pinball_avg, 4),
-        "PICP_80_%": round(picp, 2),
-        "MPIW": round(mpiw, 4),
-        "Quantile_Crossing_%": round(crossing, 2),
-        "N_Valid": len(y_true),
+        "Pinball_Loss": round(float(np.mean([
+            pinball(y, p10_, .1), pinball(y, p50_, .5), pinball(y, p90_, .9)
+        ])), 4),
+        "PICP_80_%": round(float(np.mean((y >= p10_) & (y <= p90_)) * 100), 2),
+        "MPIW": round(float(np.mean(p90_ - p10_)), 4),
+        "Quantile_Crossing_%": round(
+            float(np.mean((p10_ > p90_) | (p10_ > p50_) | (p50_ > p90_)) * 100), 2),
+        "N_Valid": len(y),
     }

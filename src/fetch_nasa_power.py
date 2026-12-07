@@ -1,7 +1,5 @@
-"""Fetch NASA POWER hourly data with strict validation."""
-import json
-import time
-import requests
+"""NASA POWER fetch with precipitation excluded from ffill."""
+import json, time, requests
 import pandas as pd
 import numpy as np
 from tqdm import tqdm
@@ -13,10 +11,10 @@ from src.config import (
 API_URL = "https://power.larc.nasa.gov/api/temporal/hourly/point"
 
 
-def _chunk_by_year(start: str, end: str):
+def _chunk_by_year(start, end):
     for y in range(int(start[:4]), int(end[:4]) + 1):
         cs = max(start, f"{y}0101")
-        ce = min(end,   f"{y}1231")
+        ce = min(end, f"{y}1231")
         if cs <= ce:
             yield cs, ce
 
@@ -26,7 +24,8 @@ def _fetch_one(start, end, lat, lon, cache_path):
         return json.loads(cache_path.read_text())
     params = {
         "parameters": ",".join(NASA_PARAMS), "community": "RE",
-        "longitude": lon, "latitude": lat, "start": start, "end": end,
+        "longitude": lon, "latitude": lat,
+        "start": start, "end": end,
         "format": "JSON", "time-standard": "UTC",
     }
     for attempt in range(5):
@@ -40,7 +39,7 @@ def _fetch_one(start, end, lat, lon, cache_path):
             wait = 2 ** attempt
             print(f"    retry {attempt+1}/5 in {wait}s: {e}")
             time.sleep(wait)
-    raise RuntimeError(f"NASA POWER failed for {lat},{lon} {start}-{end}")
+    raise RuntimeError(f"NASA POWER failed: {lat},{lon} {start}-{end}")
 
 
 def fetch_hub_weather(name, lat, lon):
@@ -51,23 +50,23 @@ def fetch_hub_weather(name, lat, lon):
         data = payload["properties"]["parameter"]
         missing_params = [p for p in NASA_PARAMS if p not in data]
         if missing_params:
-            raise ValueError(f"{name}: NASA POWER missing params {missing_params}")
+            raise ValueError(f"{name}: missing {missing_params}")
 
         df = pd.DataFrame(data)
-        df.index = pd.to_datetime(df.index, format="%Y%m%d%H", utc=True)
-        df.index = df.index.tz_localize(None)
+        df.index = pd.to_datetime(df.index, format="%Y%m%d%H", utc=True).tz_localize(None)
         df.index.name = "timestamp"
         frames.append(df)
 
     out = pd.concat(frames).sort_index()
-    assert not out.index.has_duplicates, f"{name}: duplicate NASA timestamps"
+    assert not out.index.has_duplicates, f"{name}: duplicate timestamps"
     out = out.replace(-999.0, np.nan)
 
-    # Impute non-radiation only (causal ffill, bounded)
-    non_rad = [c for c in out.columns if c not in NASA_RADIATION_COLS]
-    out[non_rad] = out[non_rad].ffill(limit=MAX_WEATHER_GAP_HOURS)
-
-    # Radiation: leave NaN; nightime=0 handled in engineer_features
+    # Radiation → keep NaN (handled by SZA-based filling)
+    # Precipitation → keep NaN (accumulation; ffill is physically wrong)
+    # Other covariates → bounded causal ffill
+    ffill_cols = [c for c in out.columns
+                  if c not in NASA_RADIATION_COLS and c != "PRECTOTCORR"]
+    out[ffill_cols] = out[ffill_cols].ffill(limit=MAX_WEATHER_GAP_HOURS)
     return out
 
 
@@ -95,14 +94,13 @@ def build_weighted_weather():
     for name, df in hub_dfs.items():
         weighted[f"ghi_{name}"] = df["ALLSKY_SFC_SW_DWN"].reindex(idx)
 
-    # Coverage tracking (non-NaN weight fraction per row)
-    weighted["hub_coverage"] = (weight_sum / sum(i["weight"] for i in SOLAR_HUBS.values())).mean(axis=1)
+    total_w = sum(i["weight"] for i in SOLAR_HUBS.values())
+    weighted["hub_coverage"] = (weight_sum / total_w).mean(axis=1)
 
     out = PROCESSED_DIR / "nasa_power_weighted_utc.parquet"
     weighted.to_parquet(out)
-    print(f"Saved {out} | shape={weighted.shape}")
-    print(f"  Coverage: min={weighted['hub_coverage'].min():.2f}, "
-          f"mean={weighted['hub_coverage'].mean():.2f}")
+    print(f"Saved {out} | shape={weighted.shape} | "
+          f"coverage min={weighted['hub_coverage'].min():.2f}")
 
 
 if __name__ == "__main__":

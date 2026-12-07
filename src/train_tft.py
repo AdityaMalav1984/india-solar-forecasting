@@ -1,5 +1,12 @@
 """
-TFT with segment-filtered groups, solar_mw target, origin-aligned NGI evaluation.
+TFT with:
+- Segment-based groups (segments preserved across train/val/test)
+- NaNLabelEncoder for unseen groups
+- Static normalization group (unseen segments normalize correctly)
+- No solar_cap_proxy in known future features
+- Target = solar_ngi row-wise (trained objective)
+- Evaluation = origin-aligned NGI via encoder-boundary cap_proxy
+- Explicit documented objective mismatch vs LightGBM
 """
 import warnings
 warnings.filterwarnings("ignore")
@@ -11,11 +18,13 @@ import lightning.pytorch as pl
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_forecasting import TimeSeriesDataSet, TemporalFusionTransformer
 from pytorch_forecasting.data import GroupNormalizer
+from pytorch_forecasting.data.encoders import NaNLabelEncoder
 from pytorch_forecasting.metrics import QuantileLoss
 import matplotlib.pyplot as plt
 
 from src.config import PROCESSED_DIR, MODELS_DIR, RESULTS_DIR, TRAIN_END, VAL_END
 from src.evaluate import compute_metrics, compute_quantile_metrics
+from src.preflight import assert_splits_nonempty, assert_no_future_proxy_leak
 
 TFT_DIR = MODELS_DIR / "tft"
 TFT_DIR.mkdir(parents=True, exist_ok=True)
@@ -23,42 +32,43 @@ TFT_DIR.mkdir(parents=True, exist_ok=True)
 ENCODER_LEN = 72
 PRED_LEN = 24
 QUANTILES = [0.1, 0.5, 0.9]
-TARGET = "solar_mw"  # Raw MW; NGI applied at evaluation
+TARGET = "solar_ngi"  # Row-wise; aligned with LightGBM's training target
 MIN_SEGMENT_LEN = ENCODER_LEN + PRED_LEN + 10
 
 
 def prepare_df(df):
-    """Segment into contiguous blocks; only keep segments seen in training."""
+    """Segment via index gaps; keep ALL segments (train+val+test)."""
     df = df.sort_index().copy()
-
-    # Drop rows where any TFT feature/target is NaN (preserve index for gap detection)
     df = df.dropna().copy()
 
-    # Detect gaps by index diff; segment by cumulative gap count
     is_gap = (df.index.to_series().diff() != pd.Timedelta(hours=1)).astype(int)
     df["segment_id"] = is_gap.cumsum()
 
-    # Drop segments too short
+    # Keep only segments long enough for a full encoder+decoder window
     seg_lens = df.groupby("segment_id").size()
     valid = seg_lens[seg_lens >= MIN_SEGMENT_LEN].index
     df = df[df.segment_id.isin(valid)].copy()
-    print(f"  - Retained {len(valid)} segments ≥{MIN_SEGMENT_LEN}h "
-          f"(dropped {(seg_lens < MIN_SEGMENT_LEN).sum()} short ones)")
-
-    # Drop segments that have no training rows (prevents unseen encoder groups)
-    train_end = pd.Timestamp(TRAIN_END)
-    train_segs = set(df.loc[df.index <= train_end, "segment_id"].unique())
-    df = df[df.segment_id.isin(train_segs)].copy()
-    print(f"  - Filtered to {len(train_segs)} segments present in training")
+    print(f"  - Kept {len(valid)} segments (>= {MIN_SEGMENT_LEN}h); "
+          f"dropped {(seg_lens < MIN_SEGMENT_LEN).sum()} short ones")
 
     df["group_id"] = "seg_" + df["segment_id"].astype(str)
-    df = df.drop(columns=["segment_id"])
+    df["static_group"] = "india"  # single normalization group
 
+    df = df.drop(columns=["segment_id"])
     df["timestamp"] = df.index
     df["time_idx"] = ((df.index - df.index.min()).total_seconds() // 3600).astype(int)
 
     for c in ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]:
         df[c] = df[c].astype(int).astype(str)
+
+    # Report segment distribution across splits
+    train_end = pd.Timestamp(TRAIN_END)
+    val_end = pd.Timestamp(VAL_END)
+    train_segs = set(df.loc[df.timestamp <= train_end, "group_id"])
+    val_segs = set(df.loc[(df.timestamp > train_end) & (df.timestamp <= val_end), "group_id"])
+    test_segs = set(df.loc[df.timestamp > val_end, "group_id"])
+    print(f"  - Segments: train={len(train_segs)}, val-only={len(val_segs - train_segs)}, "
+          f"test-only={len(test_segs - train_segs - val_segs)}")
 
     return df.reset_index(drop=True)
 
@@ -69,20 +79,28 @@ def build_dataloaders(df):
     tr_cut = int(df.loc[df.timestamp <= train_end, "time_idx"].max())
     va_cut = int(df.loc[df.timestamp <= val_end, "time_idx"].max())
 
+    # Known features — solar_cap_proxy EXCLUDED (future leakage)
     known_real = [
         "time_idx", "ALLSKY_SFC_SW_DWN", "CLRSKY_SFC_SW_DWN", "ALLSKY_KT",
         "SZA", "T2M", "RH2M", "WS10M", "PRECTOTCORR",
         "ghi_bhadla_rj", "ghi_khavda_gj", "ghi_pavagada_ka",
         "ghi_rewa_mp", "ghi_kurnool_ap",
         "cloud_attenuation_ratio", "pv_temperature_proxy_c",
-        "daylight_fraction", "solar_cap_proxy",  # cap_proxy available at all times
+        "daylight_fraction",
         "hour_sin", "hour_cos", "doy_sin", "doy_cos",
     ]
+    assert_no_future_proxy_leak(known_real)
+
     known_cat = ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]
     unk_real  = [TARGET, "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h"]
 
+    cat_encoders = {
+        "group_id":     NaNLabelEncoder(add_nan=True),
+        "static_group": NaNLabelEncoder(add_nan=True),
+    }
+
     train_df = df[df.time_idx <= tr_cut].copy()
-    val_df   = df[df.time_idx <= va_cut].copy()   # truncate at val end (encoder history preserved)
+    val_df   = df[df.time_idx <= va_cut].copy()
     test_df  = df.copy()
 
     train_ds = TimeSeriesDataSet(
@@ -92,17 +110,16 @@ def build_dataloaders(df):
         time_varying_known_categoricals=known_cat,
         time_varying_known_reals=known_real,
         time_varying_unknown_reals=unk_real,
-        target_normalizer=GroupNormalizer(groups=["group_id"], transformation=None),
+        target_normalizer=GroupNormalizer(groups=["static_group"], transformation=None),
+        categorical_encoders=cat_encoders,
         add_relative_time_idx=True, add_target_scales=True, add_encoder_length=True,
-        allow_missing_timesteps=False,  # Guaranteed by segment filtering
+        allow_missing_timesteps=False,
     )
 
-    # Val: full df up to va_cut, decoder starts after tr_cut
     val_ds = TimeSeriesDataSet.from_dataset(
         train_ds, val_df, predict=False, stop_randomization=True,
         min_prediction_idx=tr_cut + 1,
     )
-    # Test: full df, decoder starts after va_cut
     test_ds = TimeSeriesDataSet.from_dataset(
         train_ds, test_df, predict=False, stop_randomization=True,
         min_prediction_idx=va_cut + 1,
@@ -122,8 +139,8 @@ def run_single_seed(seed, df, max_epochs=15):
     tft = TemporalFusionTransformer.from_dataset(
         tl.dataset, learning_rate=1e-3, hidden_size=64, attention_head_size=4,
         dropout=0.15, hidden_continuous_size=32,
-        loss=QuantileLoss(quantiles=QUANTILES), log_interval=50,
-        reduce_on_plateau_patience=4,
+        loss=QuantileLoss(quantiles=QUANTILES),
+        log_interval=50, reduce_on_plateau_patience=4,
     )
 
     ckpt = ModelCheckpoint(
@@ -141,39 +158,47 @@ def run_single_seed(seed, df, max_epochs=15):
     print(f"Evaluating seed {seed}...")
     best = TemporalFusionTransformer.load_from_checkpoint(ckpt.best_model_path)
     raw = best.predict(sl, mode="quantiles", return_y=True)
-    q = raw.output.cpu().numpy()  # (N, PRED_LEN, 3)
-    y_mw = raw.y[0].cpu().numpy()  # (N, PRED_LEN) raw MW targets
+    q = raw.output.cpu().numpy()  # NGI space (target was row-wise NGI)
+    y_ngi_target = raw.y[0].cpu().numpy()  # row-wise NGI targets
 
     raw_out = best.predict(sl, mode="raw", return_x=True)
-    decoder_time_idx = raw_out.x["decoder_time_idx"].cpu().numpy()  # (N, PRED_LEN)
+    decoder_time_idx = raw_out.x["decoder_time_idx"].cpu().numpy()
 
-    # Lookup tables for reconstruction
-    ts_to_capproxy = dict(zip(df["time_idx"], df["solar_cap_proxy"]))
     ts_to_timestamp = dict(zip(df["time_idx"], df["timestamp"]))
+    ts_to_cap_proxy = dict(zip(df["time_idx"], df["solar_cap_proxy"]))
 
     rows = []
     for h in (1, 6, 24):
         i = h - 1
         decoder_start_idx = decoder_time_idx[:, 0]
-        encoder_end_idx = decoder_start_idx - 1  # forecast origin
+        encoder_end_idx = decoder_start_idx - 1
 
-        cap_at_origin = np.array([ts_to_capproxy.get(idx, np.nan) for idx in encoder_end_idx])
-        valid_mask = np.isfinite(cap_at_origin) & (cap_at_origin > 0)
+        cap_origin = np.array([ts_to_cap_proxy.get(idx, np.nan) for idx in encoder_end_idx])
+        cap_at_target = np.array([ts_to_cap_proxy.get(idx, np.nan)
+                                   for idx in decoder_time_idx[:, i]])
+        valid = np.isfinite(cap_origin) & np.isfinite(cap_at_target) & (cap_origin > 0)
 
-        # Skip windows with invalid origin cap_proxy
-        yt_mw = y_mw[valid_mask, i]
-        p10_mw = q[valid_mask, i, 0]
-        p50_mw = q[valid_mask, i, 1]
-        p90_mw = q[valid_mask, i, 2]
-        cap = cap_at_origin[valid_mask]
+        if valid.sum() == 0:
+            print(f"  ⚠ {h}h: 0 valid windows")
+            continue
 
-        # Convert to origin-aligned NGI
-        yt_ngi = np.clip(yt_mw / cap, 0, 1.05)
-        p10_ngi = np.clip(p10_mw / cap, 0, 1.05)
-        p50_ngi = np.clip(p50_mw / cap, 0, 1.05)
-        p90_ngi = np.clip(p90_mw / cap, 0, 1.05)
+        # Reconstitution: predict NGI (row-wise target scale) → MW → origin-aligned NGI
+        # Model's y in NGI space (row-wise). Convert to MW via target-time cap_proxy.
+        y_mw = y_ngi_target[valid, i] * cap_at_target[valid]
+        p10_mw = q[valid, i, 0] * cap_at_target[valid]
+        p50_mw = q[valid, i, 1] * cap_at_target[valid]
+        p90_mw = q[valid, i, 2] * cap_at_target[valid]
 
-        eval_times = pd.DatetimeIndex([ts_to_timestamp[idx] for idx in decoder_time_idx[valid_mask, i]])
+        # Now convert to origin-aligned NGI (dividing MW by origin cap_proxy)
+        cap_o = cap_origin[valid]
+        yt_ngi  = np.clip(y_mw  / cap_o, 0, 1.05)
+        p10_ngi = np.clip(p10_mw / cap_o, 0, 1.05)
+        p50_ngi = np.clip(p50_mw / cap_o, 0, 1.05)
+        p90_ngi = np.clip(p90_mw / cap_o, 0, 1.05)
+
+        eval_times = pd.DatetimeIndex([
+            ts_to_timestamp[idx] for idx, v in zip(decoder_time_idx[:, i], valid) if v
+        ])
 
         m = compute_metrics(yt_ngi, p50_ngi, norm_factor=1.0, index=eval_times)
         qm = compute_quantile_metrics(yt_ngi, p10_ngi, p50_ngi, p90_ngi)
@@ -189,9 +214,6 @@ def run_single_seed(seed, df, max_epochs=15):
 def main():
     print("Preparing data...")
     df = prepare_df(pd.read_parquet(PROCESSED_DIR / "model_ready_dataset.parquet"))
-    print(f"  Final df: {len(df)} rows, "
-          f"{df.group_id.nunique()} segments, "
-          f"{(df.time_idx.diff().dropna() > 1).sum()} internal gaps")
 
     seeds = [42, 1, 2025]
     results, last_model = [], None
@@ -200,12 +222,12 @@ def main():
         results.append(res)
         last_model = model
 
-    final_df = pd.concat(results, ignore_index=True)
+    final = pd.concat(results, ignore_index=True)
     out = RESULTS_DIR / "tft_results_solar_ngi_multi_seed.csv"
-    final_df.to_csv(out, index=False)
+    final.to_csv(out, index=False)
 
-    print(f"\n=== Aggregated Results (mean ± std over {len(seeds)} seeds) ===")
-    agg = final_df.groupby("Horizon_h").agg({
+    print(f"\n=== Aggregated ({len(seeds)} seeds) ===")
+    agg = final.groupby("Horizon_h").agg({
         "RMSE": ["mean", "std"],
         "nRMSE_%": ["mean", "std"],
         "RRE": ["mean", "std"],
@@ -224,7 +246,7 @@ def main():
         fig.savefig(RESULTS_DIR / f"tft_vsn_solar_ngi_{name}.png",
                     dpi=300, bbox_inches="tight")
         plt.close(fig)
-    print(f"✅ Saved TFT results to {out}")
+    print(f"✅ Saved to {out}")
 
 
 if __name__ == "__main__":

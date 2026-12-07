@@ -1,10 +1,10 @@
-"""Ablation with identical rows/targets across configs."""
+"""Ablation with identical rows (union dropna) and correct constraints."""
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
 from src.config import PROCESSED_DIR, RESULTS_DIR, TRAIN_END, VAL_END, RANDOM_SEED
 from src.evaluate import compute_metrics
-from src.preflight import assert_identical_rows, assert_splits_nonempty
+from src.preflight import assert_splits_nonempty, assert_identical_ablation
 
 HORIZONS = [1, 6, 24]
 TARGET = "solar_ngi"
@@ -41,35 +41,33 @@ def run_ablation():
     for h in HORIZONS:
         print(f"\n=== Ablation {h}h ===")
 
-        # Union of all features → identical dropna mask for all configs
         all_past = sorted({f for c in CONFIGS.values() for f in c["past"]})
         all_fut  = sorted({f for c in CONFIGS.values() for f in c["future"]})
 
         base = pd.DataFrame(index=df.index)
-        # Origin-aligned NGI target (same construction as LightGBM)
         base["y_true"] = (
             df["solar_mw"].shift(-h) / (df["solar_cap_proxy"] + 1e-6)
         ).clip(0, 1.05)
-        base["y_persist"] = (df["solar_mw"] / (df["solar_cap_proxy"] + 1e-6)).clip(0, 1.05)
-        base["target_daylight"] = df["is_daylight"].shift(-h)
+        base["y_persist"] = (
+            df["solar_mw"] / (df["solar_cap_proxy"] + 1e-6)
+        ).clip(0, 1.05)
+        base["target_dark"] = df["all_hubs_dark"].shift(-h)
         base["target_time"] = base.index + pd.Timedelta(hours=h)
-
         for f in all_past: base[f] = df[f]
         for f in all_fut:  base[f] = df[f].shift(-h)
-
         base = base.dropna()
 
-        te_, ve = pd.Timestamp(TRAIN_END), pd.Timestamp(VAL_END)
-        tr = base[base.target_time <= te_]
-        va = base[(base.target_time > te_) & (base.target_time <= ve)]
-        te = base[base.target_time > ve]
+        te_b, ve_b = pd.Timestamp(TRAIN_END), pd.Timestamp(VAL_END)
+        tr = base[base.target_time <= te_b]
+        va = base[(base.target_time > te_b) & (base.target_time <= ve_b)]
+        te = base[base.target_time > ve_b]
         assert_splits_nonempty(tr, va, te)
 
-        config_dfs = []
+        config_views = []
         base_nrmse = None
         for name, cfg in CONFIGS.items():
             fc = cfg["past"] + cfg["future"]
-            config_dfs.append(base[["y_true"]].copy())
+            config_views.append(base[fc + ["y_true"]].copy())
 
             model = lgb.LGBMRegressor(
                 objective="regression", n_estimators=2000, learning_rate=0.03,
@@ -83,12 +81,12 @@ def run_ablation():
             )
             p = model.predict(te[fc])
             p = np.clip(p, 0, 1.05)
-            p = np.where(te.target_daylight.values == 0, 0.0, p)
+            # Physical zero constraint uses all_hubs_dark
+            p = np.where(te.target_dark.values == 1, 0.0, p)
 
             m = compute_metrics(te.y_true.values, p, te.y_persist.values,
                                 norm_factor=1.0, index=te.index)
-            if base_nrmse is None:
-                base_nrmse = m["nRMSE_%"]
+            if base_nrmse is None: base_nrmse = m["nRMSE_%"]
             rows.append({
                 "Horizon_h": h, "Config": name, "Num_Features": len(fc),
                 "RMSE": m["RMSE"], "nRMSE_%": m["nRMSE_%"],
@@ -97,12 +95,11 @@ def run_ablation():
             })
             print(f"  {name:22s} nRMSE={m['nRMSE_%']:.2f}% Δ={rows[-1]['Delta_nRMSE_%']:+.2f}%")
 
-        # Verify identical rows
-        assert_identical_rows(config_dfs, f"ablation_{h}h")
+        assert_identical_ablation(config_views)
 
     out = pd.DataFrame(rows)
     out.to_csv(RESULTS_DIR / f"ablation_table_{TARGET}.csv", index=False)
-    print(f"\n✅ Saved to {RESULTS_DIR / f'ablation_table_{TARGET}.csv'}")
+    print(f"\n✅ Saved to {RESULTS_DIR}")
 
 
 if __name__ == "__main__":
