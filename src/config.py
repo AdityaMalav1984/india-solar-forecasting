@@ -35,8 +35,7 @@ SOLAR_HUBS = {
 NASA_PARAMS = [
     "ALLSKY_SFC_SW_DWN",  # All-sky irradiance
     "CLRSKY_SFC_SW_DWN",  # Clear-sky irradiance
-    "ALLSKY_KT",          # Clearness index
-    "SZA",                # Solar Zenith Angle
+    "ALLSKY_KT",          # Clearness index                # Solar Zenith Angle
     "T2M",                # Temp at 2m
     "RH2M",               # Relative Humidity
     "WS10M",              # Wind Speed at 10m

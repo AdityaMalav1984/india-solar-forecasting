@@ -1,3 +1,7 @@
+# NOTE: NASA POWER provides historical reanalysis weather. 
+# Using target-time weather (shift(-h)) constitutes an ORACLE-WEATHER upper-bound experiment,
+# representing accuracy if a perfect Numerical Weather Prediction (NWP) existed.
+
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
@@ -17,7 +21,7 @@ PAST_FEATURES = [
     "net_load_lag_24","net_load_lag_168",
     "solar_ramp_1h","solar_ramp_3h","kt_volatility_6h",
 ]
-FUTURE_FEATURES = [
+ORACLE_FUTURE_FEATURES = [
     "ALLSKY_SFC_SW_DWN","CLRSKY_SFC_SW_DWN","ALLSKY_KT","SZA",
     "T2M","RH2M","WS10M","PRECTOTCORR",
     "ghi_bhadla_rj","ghi_khavda_gj","ghi_pavagada_ka",
@@ -31,7 +35,7 @@ FUTURE_FEATURES = [
 def prepare_horizon_data(df, target, h):
     """Align past features at time t with future exogenous features and target at t + h."""
     X_past = df[PAST_FEATURES]
-    X_future = df[FUTURE_FEATURES].shift(-h)
+    X_future = df[ORACLE_FUTURE_FEATURES].shift(-h)
     data = pd.concat([X_past, X_future], axis=1)
     
     data["y_true"]          = df[target].shift(-h)
@@ -67,7 +71,7 @@ def _shap_plot(model, X, target, h):
 def run_baselines():
     print("Loading feature-engineered dataset...")
     df = pd.read_parquet(PROCESSED_DIR / "model_ready_dataset.parquet")
-    feats = PAST_FEATURES + FUTURE_FEATURES
+    feats = PAST_FEATURES + ORACLE_FUTURE_FEATURES
     summaries, regimes = [], []
 
     for target in TARGETS:

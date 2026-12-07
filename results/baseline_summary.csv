@@ -1,7 +1,0 @@
-Regime,N_Hours,RMSE,MAE,nRMSE_%,RRE,Skill_Score,R2,Model,Target,Horizon_h
-Overall,4200,0.0885,0.0242,8.85,0.0153,0.037,0.9456,LightGBM,solar_cuf,1
-Overall,4200,0.0921,0.0281,9.21,0.0139,-0.003,0.941,LightGBM,solar_cuf,6
-Overall,4200,0.0909,0.0261,9.09,0.0145,0.0105,0.9426,LightGBM,solar_cuf,24
-Overall,4200,8817.9619,6809.4456,5.23,3913.8504,0.1575,0.8404,LightGBM,net_load_mw,1
-Overall,4200,15846.7664,13078.7299,9.4,4619.0218,-0.5141,0.4844,LightGBM,net_load_mw,6
-Overall,4200,10207.6591,6942.7192,6.05,2860.6088,0.0247,0.7861,LightGBM,net_load_mw,24

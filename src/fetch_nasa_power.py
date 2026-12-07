@@ -59,7 +59,8 @@ def fetch_hub_weather(name: str, lat: float, lon: float) -> pd.DataFrame:
         
         # Convert UTC -> IST, hour-beginning IST (floor)
         df.index = pd.to_datetime(df.index, format="%Y%m%d%H", utc=True)
-        df.index = (df.index.tz_convert("Asia/Kolkata").tz_localize(None) + pd.Timedelta(minutes=30)).floor("h")
+        # Keep in UTC. We will align intervals explicitly in align_datasets.py
+        df.index = df.index.tz_localize(None)
         df.index.name = "timestamp"
         frames.append(df)
 

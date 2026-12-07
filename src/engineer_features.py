@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 import holidays
+import pvlib
 from src.config import PROCESSED_DIR
 
 
@@ -27,7 +28,15 @@ def engineer_features():
     df[weather_cols] = df[weather_cols].ffill().bfill()
     
     # Forward-fill capacity proxy (installed capacity grows, it doesn't drop to 0)
-    df["solar_cap_proxy"] = df["solar_cap_proxy"].ffill().bfill()
+    df["solar_cap_proxy"] = df["solar_cap_proxy"].ffill()
+
+        # Calculate SZA locally using pvlib
+    # We use the approximate center of India (22.5, 79.0) for the weighted national average
+    print("Calculating Solar Zenith Angle (SZA) locally...")
+    solpos = pvlib.solarposition.get_solarposition(
+        time=df.index, latitude=22.5, longitude=79.0
+    )
+    df["SZA"] = solpos["zenith"]
     # -----------------------------------------------------------
 
     # 1. Physics & PV Efficiency Features
