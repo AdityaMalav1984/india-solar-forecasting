@@ -78,7 +78,7 @@ def run_ablation():
                 p = np.where(te_.target_daylight.values == 0, 0.0, p)
 
             # Evaluate
-            m = compute_metrics(te_.y_true.values, p, te_.y_persist.values, norm_factor=1.0)
+            m = compute_metrics(te_.y_true.values, p, te_.y_persist.values, norm_factor=1.0,index=te_.index)
             if base_nrmse is None:
                 base_nrmse = m["nRMSE_%"]
                 

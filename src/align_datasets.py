@@ -91,7 +91,7 @@ def align_and_clean():
     merged = hourly.join(weather, how="inner")
     
     # Target derivation
-    merged["net_load_mw"] = merged["demand_mw"] - merged["solar_mw"]
+    merged["net_load_mw"] = merged["demand_mw"] - merged["solar_mw"] - merged["wind_mw"]
     
     # Capacity proxy (30-day trailing 99th percentile, NO forward/backward fill to prevent leakage)
     merged["solar_cap_proxy"] = (

@@ -83,6 +83,7 @@ def run_baselines():
             p_df = evaluate_by_regime(
                 te.y_true.values, te.y_persist.values, te.target_season.values,
                 y_persist=te.y_persist.values, norm_factor=norm,
+                index=te.index
             )
             p_df["Model"] = "Persistence_24h"
             p_df["Target"] = target
@@ -113,6 +114,7 @@ def run_baselines():
             l_df = evaluate_by_regime(
                 te.y_true.values, preds, te.target_season.values,
                 y_persist=te.y_persist.values, norm_factor=norm,
+                index=te.index
             )
             l_df["Model"] = "LightGBM"
             l_df["Target"] = target
