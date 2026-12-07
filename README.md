@@ -1,88 +1,111 @@
 # Multi-Horizon Solar & Net-Load Forecasting for the Indian Power Grid
 
-This repository contains the complete, reproducible pipeline for **Multi-Horizon (1h, 6h, 24h) Solar Generation and Net-Load forecasting** on the Indian power grid. 
-
-The framework fuses **Grid-India (POSOCO)** generation data with **NASA POWER** satellite weather data across 5 major utility-scale solar hubs. It mitigates non-stationarity via a shifted rolling-peak Normalized Generation Index (NGI) and uses physics-informed features (Cloud Attenuation Ratio, PV Cell Temperature calculated via `pvlib`). 
+Reproducible pipeline for 1h/6h/24h **solar (NGI)** and **net-load** forecasting on the Indian grid.
 
 ---
 
-## 📊 Datasets & Methodology
+## 📊 Data Sources
 
-### 1. Grid-India (POSOCO) Power System Data
-* **Source:** Mendeley Data (`DOI: 10.17632/y58jknpgs8.2`)
-* **Time Span:** September 2021 – June 2025.
-* **Resolution:** Mixed 5-minute and 10-second SCADA intervals, strictly resampled to **hourly**.
-* **Targets:** 
-  * **`solar_ngi`**: Solar Generation normalized by a 30-day trailing 99th-percentile capacity proxy (shifted by 1 hour to prevent data leakage). This solves the non-stationarity of India's rapid solar expansion.
-  * **`net_load_mw`**: True residual demand calculated as `Demand - Solar - Wind`.
+### Grid-India (POSOCO) — Mendeley `10.17632/y58jknpgs8.2`
+- **Span:** Sept 2021 – Jun 2025
+- **Raw resolution:** 5-min (2021–2022) and 10-sec (2023) SCADA; hourly (2024–2025)
+- **Aggregation:** Sample-and-hold → 1-min → 1-hour. Hourly values are only retained if **≥80% minute coverage** is achieved. Gaps >3h become `NaN`.
+- **Targets:**
+  - `solar_ngi = solar_mw / solar_cap_proxy` (see §NGI below)
+  - `net_load_mw = demand_mw − solar_mw − wind_mw`
+- **Target imputation:** **None.** Missing targets remain `NaN` and are excluded from training/evaluation.
 
-### 2. NASA POWER Weather Data
-* **Source:** NASA POWER Hourly Point API.
-* **Spatial Fusion:** Capacity-weighted average of 5 hubs: Bhadla (30%), Khavda (25%), Pavagada (20%), Rewa (12%), Kurnool (13%).
-* **Solar Zenith Angle (SZA):** Calculated locally using `pvlib` with timezone-aware IST timestamps at the interval midpoint.
-* **Interval Alignment:** NASA provides UTC hourly averages. These are shifted to IST and aligned to Grid-India hourly blocks. *(Note: A 30-minute overlap limitation is acknowledged).*
-
----
-
-## ⚠️ Important Methodological Notes
-
-1. **Oracle-Weather Upper Bound:** Because NASA POWER provides historical reanalysis data rather than archived Numerical Weather Prediction (NWP) forecasts, supplying target-time weather constitutes an **oracle-weather upper bound**. It establishes the maximum achievable accuracy if perfect weather forecasts were available.
-2. **Ramp-Rate Error (RRE):** Calculated strictly by validating that consecutive timestamps are exactly 1 hour apart, preventing artificial ramps across data gaps.
-3. **Missing Data:** Gaps due to missing NASA observations or grid outages are preserved as `NaN` in the dataframe, and the `time_idx` for TFT is computed using epoch-time to ensure exact hourly continuity.
+### NASA POWER — Hourly Point API
+- **Source params:** `ALLSKY_SFC_SW_DWN`, `CLRSKY_SFC_SW_DWN`, `ALLSKY_KT`, `T2M`, `RH2M`, `WS10M`, `PRECTOTCORR`
+- **Spatial fusion:** Weighted average of 5 hubs (Bhadla 30%, Khavda 25%, Pavagada 20%, Rewa 12%, Kurnool 13%). Weights are renormalized per row over available hubs; `NaN` preserved if all hubs missing.
+- **SZA:** Not provided by NASA at hourly resolution. Computed locally via `pvlib` at each hub, then capacity-weighted to a fleet average. `daylight_fraction` = weighted fraction of hubs with SZA < 88°.
+- **Interval alignment:** NASA timestamps mark the **start** of each UTC hour. After UTC→IST conversion, intervals are 15-min upsampled and averaged to IST hourly blocks (interval-overlap approximation). A 30-minute residual offset is documented as a methodological limitation.
+- **Weather imputation:** Causal forward-fill only (≤3h) for covariates. Radiation columns kept as `NaN` until nighttime handling; nighttime irradiance is set to `0.0` physically.
 
 ---
 
-## 🚀 Key Results
+## 🎯 NGI (Normalized Generation Index)
 
-*(Placeholder: Run the pipeline to generate `results/baseline_summary.csv` and `results/tft_results_solar_ngi_multi_seed.csv` to populate these tables).*
+True installed capacity is not published hourly. We use a **30-day trailing 99th-percentile proxy** (requires 720 warm-up hours, shift-1 to prevent same-row leakage).
 
-### Table I: Multi-Horizon Benchmark (Solar NGI)
+**Origin-aligned target (used by all models at evaluation):**
 
-| Horizon | Model | RMSE | nRMSE (%) | RRE (Ramp Error) | PICP 80% |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **1-Hour** | LightGBM | TBD | TBD | TBD | -- |
-| | **TFT (Proposed)** | TBD | TBD | TBD | TBD |
-| **6-Hour** | LightGBM | TBD | TBD | TBD | -- |
-| | **TFT (Proposed)** | TBD | TBD | TBD | TBD |
-| **24-Hour** | LightGBM | TBD | TBD | TBD | -- |
-| | **TFT (Proposed)** | TBD | TBD | TBD | TBD |
+$$
+\text{NGI}_{t,h} = \frac{\text{SolarMW}_{t+h}}{\text{CapacityProxy}_t}
+$$
 
-### Table II: Ablation Study (LightGBM)
+Where `CapacityProxy_t` is available strictly *before* the forecast issue time `t`.
 
-| Horizon | Configuration | nRMSE (%) | ΔnRMSE (%) |
-| :--- | :--- | :--- | :--- |
-| **1h** | A: Lag + Calendar Only | TBD | -- |
-| | B: + NASA POWER Weather | TBD | TBD |
-| | C: + Physics & Ramps | TBD | TBD |
-| **24h** | A: Lag + Calendar Only | TBD | -- |
-| | B: + NASA POWER Weather | TBD | TBD |
-| | C: + Physics & Ramps | TBD | TBD |
+- **LightGBM / ablation:** target constructed as `solar_mw.shift(-h) / solar_cap_proxy` (origin-aligned).
+- **TFT:** predicts raw `solar_mw`; NGI is recovered post-hoc by dividing by `solar_cap_proxy` at the encoder boundary (forecast origin) of each decoder window.
 
 ---
 
-## 🖼️ Interpretability & Feature Importance
+## ⚠️ Oracle-Weather Upper Bound
 
-*(Placeholder: Insert SHAP and VSN plots here after running the models)*
-![TFT VSN Decoder](./results/tft_vsn_solar_ngi_decoder_variables.png)
+NASA POWER provides **reanalysis** (retrospective best-estimate), not issued NWP forecasts. Using target-time weather constitutes an **oracle-weather upper bound**, not an operational forecast. Real deployment requires archived NWP issue-time forecasts.
 
 ---
 
-## 📂 Repository Structure
+## 🧪 Train / Val / Test Splits
+
+| Split | Target-time range |
+|---|---|
+| Train | ≤ `2023-12-31 23:00` |
+| Val   | `2024-01-01 00:00` → `2024-12-31 23:00` |
+| Test  | `2025-01-01 00:00` → `2025-06-30 23:00` |
+
+Splits are **by target timestamp**, not by forecast origin.
+
+---
+
+## 🧩 TFT Sequence Handling
+
+- Rows dropped (any NaN in features/targets) → segments identified by index-gap.
+- Segments shorter than `72 + 24 + 10 = 106h` dropped.
+- Segments not present in training dropped (prevents unseen group encoders).
+- Val/test built via `min_prediction_idx` on the truncated full dataframe → **72-hour encoder history preserved across split boundaries.**
+- `allow_missing_timesteps=False` (contiguity guaranteed by segment filtering).
+
+---
+
+## 🧪 Baselines
+
+- **Persistence:** `ŷ_{t+h} = y_t` (last observation).
+- **Seasonal-Naive:** `ŷ_{t+h} = y_{t+h-24}` (same hour yesterday).
+- **LightGBM:** Direct multi-horizon, oracle-weather features.
+
+Baselines are evaluated as standalone models — no self-skill score.
+
+---
+
+## 📏 Metrics
+
+All metrics reject empty, length-mismatched, or non-finite inputs.
+
+- **RMSE / MAE / nRMSE** — `nRMSE_% = RMSE / norm × 100`; `norm=1.0` for NGI, `tr_mean(|net_load|)` for net load.
+- **RRE** — MAE of 1-hour differences, computed **only** on consecutive hourly timestamps.
+- **Forecast Skill Score** — vs Persistence: `S = 1 − RMSE_model / RMSE_persist`.
+- **Quantile metrics (TFT)** — Pinball loss, PICP@80%, MPIW, quantile crossing %.
+
+---
+
+## 📂 Repository
 
 ```text
 india-solar-forecasting/
-├── data/                  # Raw Excel and processed Parquet (git-ignored)
-├── models/                # Saved LightGBM and TFT checkpoints (git-ignored)
-├── results/               # All CSVs, SHAP plots, and TFT VSN plots
 ├── src/
-│   ├── config.py          # Paths, dates, solar hub coordinates
-│   ├── fetch_nasa_power.py# Pulls hourly API data & calculates UTC->IST
-│   ├── align_datasets.py  # Merges data, enforces strict hourly, NGI
-│   ├── engineer_features.py# pvlib SZA, physics, lags, calendar
-│   ├── evaluate.py        # Timestamp-aware RMSE, nRMSE, RRE
-│   ├── train_baselines.py # LightGBM (oracle-weather explicit)
-│   ├── run_ablation.py    # Feature group ablation runner
-│   └── train_tft.py       # Probabilistic TFT (3 seeds, epoch time_idx)
+│   ├── config.py
+│   ├── preflight.py          # Reusable assertions
+│   ├── fetch_nasa_power.py
+│   ├── align_datasets.py
+│   ├── engineer_features.py
+│   ├── evaluate.py
+│   ├── train_baselines.py
+│   ├── run_ablation.py
+│   └── train_tft.py
+├── tests/
+│   └── test_pipeline.py
 └── requirements.txt
 ```
 
