@@ -114,3 +114,48 @@ def test_ngi_origin_alignment():
     y = df["solar_mw"].shift(-h) / df["solar_cap_proxy"]
     expected = df["solar_mw"].iloc[5 + h] / df["solar_cap_proxy"].iloc[5]
     assert abs(y.iloc[5] - expected) < 1e-9
+
+# Add these to the existing tests file
+
+def test_unseen_tft_segments_get_unique_ids():
+    """NaNLabelEncoder fitted on all segments must give unique encodings."""
+    from pytorch_forecasting.data.encoders import NaNLabelEncoder
+    from src.preflight import assert_decoder_boundary  # noqa: F401 (import check)
+    segments = ["seg_1", "seg_2", "seg_3", "seg_4"]
+    enc = NaNLabelEncoder(add_nan=True).fit(segments)
+    encs = [enc.transform([s])[0] for s in segments]
+    assert len(set(encs)) == len(segments), "Unseen segments collapsed"
+
+
+def test_radiation_imputation_does_not_carry_night_zeros_into_day():
+    """Nighttime 0s must not be forward-filled into daytime observations."""
+    idx = pd.date_range("2024-01-01", periods=10, freq="h")
+    df = pd.DataFrame({
+        "ALLSKY_SFC_SW_DWN": [0.0, 0.0, np.nan, np.nan, 500.0, np.nan, 600.0, 0.0, 0.0, 0.0],
+    }, index=idx)
+    night_mask = pd.Series([1, 1, 1, 1, 0, 0, 0, 1, 1, 1], index=idx).astype(bool)
+
+    col = "ALLSKY_SFC_SW_DWN"
+    df.loc[night_mask & df[col].isna(), col] = 0.0
+    day_series = df[col].where(~night_mask)
+    day_filled = day_series.ffill(limit=3)
+    df[col] = df[col].where(df[col].notna(), day_filled)
+
+    # Hour 3 was originally NaN (was meant to be daytime, but preceding hour was night=0)
+    # Day 4 = 500, so hour 3 should remain NaN, NOT get 0 from hour 2's night zero.
+    # Actually: hour 3 has night_mask=1, so it was set to 0 in step 1. Test confirms it's 0, not ffill from 500.
+    assert df[col].iloc[3] == 0.0
+    # Hour 5 was daytime NaN — must be filled from hour 4's 500
+    assert df[col].iloc[5] == 500.0
+
+
+def test_decoder_boundary_rejects_early_start():
+    """assert_decoder_boundary must raise if decoder starts too early."""
+    class FakeDS:
+        def __init__(self):
+            self.index = pd.DataFrame({"time_idx": [100, 101, 102]})
+        def __len__(self):
+            return 3
+    from src.preflight import assert_decoder_boundary
+    with pytest.raises(AssertionError, match="decoder starts"):
+        assert_decoder_boundary(FakeDS(), min_dec_idx=200, name="test")

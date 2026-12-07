@@ -128,7 +128,18 @@ def align_and_clean():
               f"{len(h)}h, {valid} valid")
 
     hourly = pd.concat(hourly_frames).sort_index()
-    hourly = hourly[~hourly.index.duplicated(keep="first")].asfreq("h")
+
+    # Cross-file conflict check BEFORE deduplication
+    dupes = hourly.index.duplicated(keep=False)
+    if dupes.any():
+        conflict = hourly[dupes].groupby(level=0).nunique()
+        n_conflict = (conflict > 1).any(axis=1).sum()
+        if n_conflict > 0:
+            examples = list(conflict[(conflict > 1).any(axis=1)].index[:5])
+            print(f"  ⚠ {n_conflict} timestamps across files have conflicting values")
+            print(f"    First 5: {examples}")
+        hourly = hourly[~hourly.index.duplicated(keep="first")]
+    hourly = hourly.asfreq("h")
 
     # Physical range checks
     for col in ["solar_mw", "wind_mw", "demand_mw"]:
@@ -144,7 +155,7 @@ def align_and_clean():
     print("Merging weather...")
     weather = pd.read_parquet(PROCESSED_DIR / "nasa_power_weighted_utc.parquet")
     weather_ist = weather.tz_localize("UTC").tz_convert("Asia/Kolkata")
-    weather_15 = weather_ist.resample("15min").ffill()
+    weather_15 = weather_ist.resample("15min").ffill(limit=4)
     weather_hourly = weather_15.resample("h").mean()
     weather_hourly.index = weather_hourly.index.tz_localize(None)
 

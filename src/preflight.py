@@ -28,21 +28,18 @@ def assert_features_present(df, features, name="df"):
 
 def assert_target_finite(y, name="target"):
     y = np.asarray(y, dtype=float)
-    finite = np.isfinite(y)
-    assert finite.all(), f"{name}: {(~finite).sum()} non-finite values"
+    assert np.isfinite(y).all(), f"{name}: {(~np.isfinite(y)).sum()} non-finite"
     print(f"  ✓ {name}: {len(y)} finite values")
 
 
 def assert_no_future_proxy_leak(known_features):
-    """solar_cap_proxy must NOT be a known future feature (leakage)."""
-    forbidden = {"solar_cap_proxy", "solar_ngi"}
+    forbidden = {"solar_cap_proxy", "solar_ngi", "solar_mw"}
     leaked = forbidden & set(known_features)
-    assert not leaked, f"Future proxy leak: {leaked} in known features"
+    assert not leaked, f"Future proxy leak: {leaked}"
     print(f"  ✓ No future proxy leak (excluded: {forbidden})")
 
 
 def assert_identical_ablation(per_config_dfs):
-    """Verify A/B/C share identical rows and targets."""
     if len(per_config_dfs) < 2:
         return
     ref = per_config_dfs[0]
@@ -53,16 +50,35 @@ def assert_identical_ablation(per_config_dfs):
     print(f"  ✓ Ablation: {len(per_config_dfs)} configs share rows/targets")
 
 
-def assert_decoder_time_ranges(train_ds, val_ds, test_ds, train_end, val_end):
-    """Verifies TFT split boundaries at the decoder level."""
-    for name, ds, min_end, max_end in [
-        ("train", train_ds, None, pd.Timestamp(train_end)),
-        ("val",   val_ds,   pd.Timestamp(train_end), pd.Timestamp(val_end)),
-        ("test",  test_ds,  pd.Timestamp(val_end), None),
-    ]:
-        first_idx = ds.decoded_index["decoder_time_idx"].min()
-        last_idx = ds.decoded_index["decoder_time_idx"].max()
-        print(f"  ✓ TFT {name}: decoder_time_idx [{first_idx}, {last_idx}]")
+def assert_decoder_boundary(ds, min_dec_idx, max_dec_idx=None, name="ds"):
+    """Verify TFT dataset's decoder time_idx range respects the boundary."""
+    if len(ds) == 0:
+        raise ValueError(f"{name}: empty dataset")
+
+    idx_df = ds.index
+    col = next((c for c in idx_df.columns
+                if "first_prediction" in c.lower() or c == "time_idx"), None)
+
+    if col is not None:
+        min_dec = int(idx_df[col].min())
+        max_dec = int(idx_df[col].max()) + 23  # worst-case last sample's decoder end
+    else:
+        # Fallback: sample one batch
+        x, _ = ds[0]
+        dec = x["decoder_time_idx"]
+        min_dec = int(dec.min())
+        max_dec = int(dec.max())
+
+    if min_dec < min_dec_idx:
+        raise AssertionError(
+            f"{name}: decoder starts at {min_dec} < {min_dec_idx}"
+        )
+    if max_dec_idx is not None and max_dec > max_dec_idx:
+        raise AssertionError(
+            f"{name}: decoder ends at {max_dec} > {max_dec_idx}"
+        )
+    print(f"  ✓ {name}: decoder [{min_dec}, {max_dec}] "
+          f"(min boundary {min_dec_idx})")
 
 
 def preflight_dataframe(df, feature_cols, target_col):

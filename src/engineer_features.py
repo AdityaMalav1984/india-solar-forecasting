@@ -1,4 +1,4 @@
-"""Physics + calendar with documented imputation."""
+"""Physics + calendar with daylight-safe radiation imputation."""
 import numpy as np
 import pandas as pd
 import holidays
@@ -36,27 +36,31 @@ def engineer_features():
 
     df["SZA"] = sza_w
     df["daylight_fraction"] = daylight_w
-    # Fleet "dark" = no hub meaningfully lit (used for hard-zero constraint)
     df["all_hubs_dark"] = (daylight_w < 0.05).astype(int)
-    # is_daylight = majority lit (soft predictor; not used for hard-zero)
     df["is_daylight"] = (daylight_w > 0.5).astype(int)
 
-    print("Weather imputation...")
+    print("Weather imputation (daylight-safe)...")
     radiation = [c for c in df.columns if c.startswith("ghi_")] + NASA_RADIATION_COLS
     night_mask = df["all_hubs_dark"] == 1
+
     for col in radiation:
+        # Step 1: nighttime NaN → 0 (physical)
         df.loc[night_mask & df[col].isna(), col] = 0.0
-        df[col] = df[col].ffill(limit=MAX_WEATHER_GAP_HOURS)
+        # Step 2: daytime NaN → ffill only from DAYTIME observations
+        day_series = df[col].where(~night_mask)  # night → NaN (don't use for ffill)
+        day_filled = day_series.ffill(limit=MAX_WEATHER_GAP_HOURS)
+        # Step 3: use day_filled ONLY where original is still NaN (daytime)
+        df[col] = df[col].where(df[col].notna(), day_filled)
+
     for col in ["T2M", "RH2M", "WS10M"]:
         df[col] = df[col].ffill(limit=MAX_WEATHER_GAP_HOURS)
-    # PRECTOTCORR: NO ffill (accumulation variable)
+    # PRECTOTCORR: no ffill (accumulation)
 
     eps = 1e-5
     df["cloud_attenuation_ratio"] = (
         df["ALLSKY_SFC_SW_DWN"] / (df["CLRSKY_SFC_SW_DWN"] + eps)
     ).clip(0, 1.2)
 
-    # Custom Ross/Sandia proxy (documented, NOT pvlib NOCT)
     df["pv_temperature_proxy_c"] = (
         df["T2M"] + ((45.0 - 20.0) / 800.0) * df["ALLSKY_SFC_SW_DWN"] - 0.5 * df["WS10M"]
     )
@@ -69,8 +73,7 @@ def engineer_features():
     df["solar_ramp_3h"] = df["solar_ngi"].shift(1) - df["solar_ngi"].shift(4)
     df["kt_volatility_6h"] = df["ALLSKY_KT"].rolling(6, min_periods=6).std()
 
-    hour = df.index.hour
-    doy = df.index.dayofyear
+    hour = df.index.hour; doy = df.index.dayofyear
     df["hour_sin"] = np.sin(2 * np.pi * hour / 24.0)
     df["hour_cos"] = np.cos(2 * np.pi * hour / 24.0)
     df["doy_sin"] = np.sin(2 * np.pi * doy / 365.25)
