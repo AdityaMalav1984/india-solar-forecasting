@@ -29,16 +29,32 @@ def prepare_df(df):
     df = df.sort_index().copy()
     df = df.dropna().copy()
     
-    # ISSUE C FIX: Create contiguous sequences (group_id)
-    df["seq_id"] = (df.index.to_series().diff() != pd.Timedelta(hours=1)).cumsum()
-    df["group_id"] = "grid_" + df["seq_id"].astype(str)
-    df.drop(columns=["seq_id"], inplace=True)
-    
     df["timestamp"] = df.index
     df["time_idx"] = ((df.index - df.index.min()).total_seconds() // 3600).astype(int)
     
+    # USE A SINGLE GROUP ID
+    # PyTorch Forecasting will skip windows spanning time_idx gaps.
+    # This eliminates the unseen group encoder problem entirely.
+    df["group_id"] = "india_grid"
+    
     for c in ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]:
         df[c] = df[c].astype(int).astype(str)
+        
+    # --- PREFLIGHT CHECK ---
+    train_end = pd.Timestamp(TRAIN_END)
+    train_groups = set(df.loc[df.timestamp <= train_end, "group_id"])
+    future_groups = set(df.loc[df.timestamp > train_end, "group_id"])
+    unseen_groups = future_groups - train_groups
+    
+    print("Training groups:", len(train_groups))
+    print("Unseen validation/test groups:", len(unseen_groups))
+    if unseen_groups:
+        raise ValueError(
+            "TFT has unseen validation/test sequence groups. "
+            "Review group encoders and target normalization."
+        )
+    # -----------------------
+    
     return df.reset_index(drop=True)
 
 def build_dataloaders(df):

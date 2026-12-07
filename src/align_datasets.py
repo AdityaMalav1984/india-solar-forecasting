@@ -50,11 +50,13 @@ def align_and_clean():
     
     weather = pd.read_parquet(PROCESSED_DIR / "nasa_power_weighted_utc.parquet")
     
-    # ISSUE B FIX: Interval-overlap weighted resampling
-    # Convert to IST, upsample to 15 mins, then average back to 1h
-    weather_ist = weather.tz_localize("UTC").tz_convert("Asia/Kolkata").tz_localize(None)
+    # Interval-overlap weighted resampling
+    weather_ist = weather.tz_localize("UTC").tz_convert("Asia/Kolkata")
     weather_15 = weather_ist.resample("15min").ffill()
     weather_hourly = weather_15.resample("h").mean()
+    
+    # CRITICAL FIX: Remove timezone metadata before joining naive IST `hourly`
+    weather_hourly.index = weather_hourly.index.tz_localize(None)
         
     merged = hourly.join(weather_hourly, how="inner")
     
