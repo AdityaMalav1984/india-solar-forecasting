@@ -1,7 +1,3 @@
-# NOTE: NASA POWER provides historical reanalysis weather. 
-# Using target-time weather (shift(-h)) constitutes an ORACLE-WEATHER upper-bound experiment,
-# representing accuracy if a perfect Numerical Weather Prediction (NWP) existed.
-
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
@@ -12,15 +8,19 @@ from src.config import PROCESSED_DIR, MODELS_DIR, RESULTS_DIR, TRAIN_END, VAL_EN
 from src.evaluate import evaluate_by_regime
 
 HORIZONS = [1, 6, 24]
-TARGETS  = ["solar_cuf", "net_load_mw"]
+TARGETS  = ["solar_ngi", "net_load_mw"] # Renamed from solar_cuf
 
 PAST_FEATURES = [
-    "solar_cuf_lag_1","solar_cuf_lag_2","solar_cuf_lag_3",
-    "solar_cuf_lag_24","solar_cuf_lag_168",
-    "net_load_lag_1","net_load_lag_2","net_load_lag_3",
-    "net_load_lag_24","net_load_lag_168",
-    "solar_ramp_1h","solar_ramp_3h","kt_volatility_6h",
+    "solar_ngi_lag_1", "solar_ngi_lag_2", "solar_ngi_lag_3",
+    "solar_ngi_lag_24", "solar_ngi_lag_168",
+    "net_load_lag_1", "net_load_lag_2", "net_load_lag_3",
+    "net_load_lag_24", "net_load_lag_168",
+    "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h",
 ]
+
+# NOTE: NASA POWER provides historical reanalysis weather. 
+# Using target-time weather (shift(-h)) constitutes an ORACLE-WEATHER upper-bound experiment,
+# representing accuracy if a perfect Numerical Weather Prediction (NWP) existed.
 ORACLE_FUTURE_FEATURES = [
     "ALLSKY_SFC_SW_DWN","CLRSKY_SFC_SW_DWN","ALLSKY_KT","SZA",
     "T2M","RH2M","WS10M","PRECTOTCORR",
@@ -75,19 +75,23 @@ def run_baselines():
     summaries, regimes = [], []
 
     for target in TARGETS:
-        norm = 1.0 if target == "solar_cuf" else float(df[target].mean())
-
         for h in HORIZONS:
             print(f"\n=== Training {target} | {h}h Ahead ===")
             h_df = prepare_horizon_data(df, target, h)
             tr, va, te = split_by_target_time(h_df)
             print(f"    Train: {len(tr)} | Val: {len(va)} | Test: {len(te)}")
 
+            # FIX nRMSE LEAKAGE: Compute norm_factor using ONLY the training set
+            if target == "solar_ngi":
+                norm = 1.0
+            else:
+                norm = float(tr[target].mean())
+
             # 1. Evaluate Persistence
             p_df = evaluate_by_regime(
                 te.y_true.values, te.y_persist.values, te.target_season.values,
                 y_persist=te.y_persist.values, norm_factor=norm,
-                index=te.index
+                index=te.index  # Pass index for strict RRE
             )
             p_df["Model"] = "Persistence_24h"
             p_df["Target"] = target
@@ -110,7 +114,7 @@ def run_baselines():
             
             # 3. Predict and apply Physics post-processing
             preds = model.predict(te[feats])
-            if target == "solar_cuf":
+            if target == "solar_ngi":
                 preds = np.clip(preds, 0, 1.05)
                 preds = np.where(te.target_daylight.values == 0, 0.0, preds)
 
@@ -118,7 +122,7 @@ def run_baselines():
             l_df = evaluate_by_regime(
                 te.y_true.values, preds, te.target_season.values,
                 y_persist=te.y_persist.values, norm_factor=norm,
-                index=te.index
+                index=te.index  # Pass index for strict RRE
             )
             l_df["Model"] = "LightGBM"
             l_df["Target"] = target

@@ -11,7 +11,7 @@ from pytorch_forecasting.data import GroupNormalizer
 from pytorch_forecasting.metrics import QuantileLoss
 import matplotlib.pyplot as plt
 
-from src.config import PROCESSED_DIR, MODELS_DIR, RESULTS_DIR, TRAIN_END, VAL_END, RANDOM_SEED
+from src.config import PROCESSED_DIR, MODELS_DIR, RESULTS_DIR, TRAIN_END, VAL_END
 from src.evaluate import compute_metrics
 
 TFT_DIR = MODELS_DIR / "tft"
@@ -20,7 +20,7 @@ TFT_DIR.mkdir(parents=True, exist_ok=True)
 ENCODER_LEN = 72   # Look back 3 days
 PRED_LEN = 24      # Predict next 24 hours
 QUANTILES = [0.1, 0.5, 0.9] # P10, P50, P90
-TARGET = "solar_cuf"  # Note: If you renamed this to 'solar_ngi' in align_datasets, update it here!
+TARGET = "solar_ngi"  # Renamed from solar_cuf
 
 
 def _pinball(y, p, q):
@@ -39,10 +39,8 @@ def prepare_df(df):
     return df.reset_index(drop=True)
 
 
-def run_single_seed(seed, df, max_epochs=15):
-    pl.seed_everything(seed)
-    print(f"\n--- Training TFT with Seed {seed} ---")
-    
+def build_dataloaders(df):
+    """Builds train, val, and test dataloaders."""
     train_end = pd.Timestamp(TRAIN_END)
     val_end = pd.Timestamp(VAL_END)
     tr_cut = int(df.loc[df.timestamp <= train_end, "time_idx"].max())
@@ -83,10 +81,19 @@ def run_single_seed(seed, df, max_epochs=15):
     tl = train_ds.to_dataloader(train=True,  batch_size=128, num_workers=0)
     vl = val_ds.to_dataloader(  train=False, batch_size=256, num_workers=0)
     sl = test_ds.to_dataloader( train=False, batch_size=256, num_workers=0)
+    
+    return tl, vl, sl
+
+
+def run_single_seed(seed, df, max_epochs=15):
+    pl.seed_everything(seed)
+    print(f"\n--- Training TFT with Seed {seed} ---")
+    
+    tl, vl, sl = build_dataloaders(df)
 
     # ISSUE 7 FIXED: hidden_size=64, hidden_continuous_size=32 (Matches manuscript)
     tft = TemporalFusionTransformer.from_dataset(
-        train_ds, learning_rate=1e-3, hidden_size=64, 
+        tl.dataset, learning_rate=1e-3, hidden_size=64, 
         attention_head_size=4, dropout=0.15, hidden_continuous_size=32, 
         loss=QuantileLoss(quantiles=QUANTILES), log_interval=50,
         reduce_on_plateau_patience=4,
@@ -100,7 +107,7 @@ def run_single_seed(seed, df, max_epochs=15):
         max_epochs=max_epochs, accelerator="auto", devices=1,
         gradient_clip_val=0.1,
         callbacks=[EarlyStopping(monitor="val_loss", patience=5, mode="min"), ckpt],
-        enable_progress_bar=True, # Keep this on so you can see it running
+        enable_progress_bar=True, 
     )
     
     trainer.fit(tft, train_dataloaders=tl, val_dataloaders=vl)
@@ -118,7 +125,11 @@ def run_single_seed(seed, df, max_epochs=15):
         p10, p50, p90 = q[:, i, 0], q[:, i, 1], q[:, i, 2]
         p10, p50, p90 = (np.clip(x, 0, 1.05) for x in (p10, p50, p90))
         
-        m = compute_metrics(yt, p50, norm_factor=1.0)
+        # IMPORTANT 7 FIX: Pass a strict hourly index for RRE calculation
+        # Since we validated continuity in align_datasets, we can create a dummy consecutive index
+        eval_index = pd.date_range(start="2025-01-01", periods=len(yt), freq="h")
+        m = compute_metrics(yt, p50, norm_factor=1.0, index=eval_index)
+        
         picp = float(np.mean((yt >= p10) & (yt <= p90)) * 100)
         mpiw = float(np.mean(p90 - p10))
         pb = float(np.mean([_pinball(yt, p10, .1), _pinball(yt, p50, .5), _pinball(yt, p90, .9)]))
@@ -129,7 +140,7 @@ def run_single_seed(seed, df, max_epochs=15):
             "PICP_80_%": round(picp, 2), "MPIW": round(mpiw, 4),
         })
         
-    # Return results and the best model (so we can plot VSN for the last seed)
+    # Return results and the best model
     return pd.DataFrame(rows), best
 
 
@@ -154,34 +165,8 @@ def main():
     summary = final_df.groupby("Horizon_h")[["RMSE", "nRMSE_%", "RRE", "PICP_80_%", "Pinball_Loss"]].agg(['mean', 'std']).round(4)
     print(summary.to_string())
 
-    # Generate VSN plots using the last trained model
     print("\nGenerating Variable Selection Network (VSN) plots from final seed...")
-    # We need to recreate the test loader to predict
-    train_end = pd.Timestamp(TRAIN_END)
-    val_end = pd.Timestamp(VAL_END)
-    tr_cut = int(df.loc[df.timestamp <= train_end, "time_idx"].max())
-    va_cut = int(df.loc[df.timestamp <= val_end,   "time_idx"].max())
-    
-    # Rebuild test_ds
-    train_ds = TimeSeriesDataSet.from_dataset(
-        TimeSeriesDataSet(
-            df[df.time_idx <= tr_cut], time_idx="time_idx", target=TARGET, group_ids=["group_id"],
-            min_encoder_length=ENCODER_LEN, max_encoder_length=ENCODER_LEN,
-            min_prediction_length=PRED_LEN, max_prediction_length=PRED_LEN,
-            time_varying_known_categoricals=["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"],
-            time_varying_known_reals=[
-                "time_idx","ALLSKY_SFC_SW_DWN","CLRSKY_SFC_SW_DWN","ALLSKY_KT","SZA",
-                "T2M","RH2M","WS10M","PRECTOTCORR","ghi_bhadla_rj","ghi_khavda_gj","ghi_pavagada_ka",
-                "ghi_rewa_mp","ghi_kurnool_ap","cloud_attenuation_ratio","pv_cell_temp_c",
-                "hour_sin","hour_cos","doy_sin","doy_cos",
-            ],
-            time_varying_unknown_reals=[TARGET, "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h"],
-            target_normalizer=GroupNormalizer(groups=["group_id"], transformation=None),
-            add_relative_time_idx=True, add_target_scales=True, add_encoder_length=True,
-        ), 
-        df[df.time_idx > va_cut - ENCODER_LEN], predict=False, stop_randomization=True
-    )
-    sl = train_ds.to_dataloader(train=False, batch_size=256, num_workers=0)
+    _, _, sl = build_dataloaders(df) # Rebuild test loader
     
     raw_out = last_model.predict(sl, mode="raw", return_x=True)
     interp = last_model.interpret_output(raw_out.output, reduction="sum")

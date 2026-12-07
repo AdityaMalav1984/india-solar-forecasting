@@ -5,25 +5,25 @@ from src.config import PROCESSED_DIR, RESULTS_DIR, TRAIN_END, VAL_END, RANDOM_SE
 from src.evaluate import compute_metrics
 
 HORIZONS = [1, 6, 24]
-TARGET = "solar_cuf"
+TARGET = "solar_ngi" # Renamed from solar_cuf
 
 LAG_PAST = [
-    "solar_cuf_lag_1","solar_cuf_lag_2","solar_cuf_lag_3",
-    "solar_cuf_lag_24","solar_cuf_lag_168",
-    "net_load_lag_1","net_load_lag_24","net_load_lag_168",
+    "solar_ngi_lag_1", "solar_ngi_lag_2", "solar_ngi_lag_3",
+    "solar_ngi_lag_24", "solar_ngi_lag_168",
+    "net_load_lag_1", "net_load_lag_24", "net_load_lag_168",
 ]
 CAL_FUT = [
-    "hour_sin","hour_cos","doy_sin","doy_cos",
-    "indian_season","is_sunday","is_indian_holiday",
+    "hour_sin", "hour_cos", "doy_sin", "doy_cos",
+    "indian_season", "is_sunday", "is_indian_holiday",
 ]
 WX_FUT = [
-    "ALLSKY_SFC_SW_DWN","CLRSKY_SFC_SW_DWN","ALLSKY_KT","SZA",
-    "T2M","RH2M","WS10M","PRECTOTCORR",
-    "ghi_bhadla_rj","ghi_khavda_gj","ghi_pavagada_ka",
-    "ghi_rewa_mp","ghi_kurnool_ap",
+    "ALLSKY_SFC_SW_DWN", "CLRSKY_SFC_SW_DWN", "ALLSKY_KT", "SZA",
+    "T2M", "RH2M", "WS10M", "PRECTOTCORR",
+    "ghi_bhadla_rj", "ghi_khavda_gj", "ghi_pavagada_ka",
+    "ghi_rewa_mp", "ghi_kurnool_ap",
 ]
-PHYS_PAST = ["solar_ramp_1h","solar_ramp_3h","kt_volatility_6h"]
-PHYS_FUT  = ["cloud_attenuation_ratio","pv_cell_temp_c","is_daylight"]
+PHYS_PAST = ["solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h"]
+PHYS_FUT  = ["cloud_attenuation_ratio", "pv_cell_temp_c", "is_daylight"]
 
 CONFIGS = {
     "A_Lag_Only":           {"past": LAG_PAST,              "future": CAL_FUT},
@@ -52,7 +52,7 @@ def run_ablation():
             d["target_time"]     = d.index + pd.Timedelta(hours=h)
             d = d.dropna()
 
-            # Split
+            # Split based on TARGET time to prevent leakage
             te, ve = pd.Timestamp(TRAIN_END), pd.Timestamp(VAL_END)
             tr = d[d.target_time <= te]
             va = d[(d.target_time > te) & (d.target_time <= ve)]
@@ -78,7 +78,12 @@ def run_ablation():
                 p = np.where(te_.target_daylight.values == 0, 0.0, p)
 
             # Evaluate
-            m = compute_metrics(te_.y_true.values, p, te_.y_persist.values, norm_factor=1.0,index=te_.index)
+            # FIX: Pass index=te_.index for strict timestamp-aware RRE
+            m = compute_metrics(
+                te_.y_true.values, p, te_.y_persist.values, norm_factor=1.0,
+                index=te_.index  
+            )
+            
             if base_nrmse is None:
                 base_nrmse = m["nRMSE_%"]
                 
@@ -92,8 +97,8 @@ def run_ablation():
             print(f"  {name:22s} | nRMSE: {m['nRMSE_%']:.2f}% | Delta: {rows[-1]['Delta_nRMSE_%']:+.2f}%")
 
     out = pd.DataFrame(rows)
-    out.to_csv(RESULTS_DIR / "ablation_table_solar_cuf.csv", index=False)
-    print(f"\n✅ Saved ablation table to {RESULTS_DIR / 'ablation_table_solar_cuf.csv'}")
+    out.to_csv(RESULTS_DIR / f"ablation_table_{TARGET}.csv", index=False)
+    print(f"\n✅ Saved ablation table to {RESULTS_DIR / f'ablation_table_{TARGET}.csv'}")
 
 
 if __name__ == "__main__":
