@@ -66,7 +66,7 @@ def align_and_clean():
     
     merged["net_load_mw"] = merged["demand_mw"] - merged["solar_mw"] - merged["wind_mw"]
     merged["solar_cap_proxy"] = (
-        merged["solar_mw"].rolling("30D", min_periods=168).quantile(0.99).shift(1)
+        merged["solar_mw"].rolling("30D", min_periods=720).quantile(0.99).shift(1)
     )
     merged["solar_ngi"] = (merged["solar_mw"] / (merged["solar_cap_proxy"] + 1e-6)).clip(0, 1.05)
     

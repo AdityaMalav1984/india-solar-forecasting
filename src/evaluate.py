@@ -5,7 +5,7 @@ from sklearn.metrics import mean_absolute_error, root_mean_squared_error, r2_sco
 SEASON_MAP = {
     0: "Winter (Dec-Feb)",
     1: "Summer (Mar-May)",
-    2: "Monsoon Onset (Jun)", # Changed for Issue 4
+    2: "Jun (Monsoon Onset)",  
     3: "Post-Monsoon (Oct-Nov)",
 }
 
