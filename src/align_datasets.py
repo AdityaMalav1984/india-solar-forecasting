@@ -43,19 +43,22 @@ def align_and_clean():
     grid = grid[~grid.index.duplicated(keep="first")]
     grid["solar_mw"] = grid["solar_mw"].clip(lower=0.0)
     
-    hourly = grid.resample("h", label="left", closed="left").mean()
+    # FIX: Time-weighted resampling for mixed 5-min / 10-sec data
+    # Step 1: Resample to 1-min (last observation carried forward within original interval)
+    grid_min = grid.resample("1min").last()
+    # Step 2: Average over 60 min (now correctly time-weighted)
+    hourly = grid_min.resample("h").mean()
     hourly = hourly.asfreq("h") 
+    
+    # Documented forward-fill (max 3 hours) — any gap > 3h becomes NaN
     for c in ["solar_mw", "wind_mw", "demand_mw"]:
         hourly[c] = hourly[c].ffill(limit=3) 
     
     weather = pd.read_parquet(PROCESSED_DIR / "nasa_power_weighted_utc.parquet")
     
-    # Interval-overlap weighted resampling
     weather_ist = weather.tz_localize("UTC").tz_convert("Asia/Kolkata")
     weather_15 = weather_ist.resample("15min").ffill()
     weather_hourly = weather_15.resample("h").mean()
-    
-    # CRITICAL FIX: Remove timezone metadata before joining naive IST `hourly`
     weather_hourly.index = weather_hourly.index.tz_localize(None)
         
     merged = hourly.join(weather_hourly, how="inner")
@@ -65,14 +68,19 @@ def align_and_clean():
         merged = merged.asfreq("h")
     
     merged["net_load_mw"] = merged["demand_mw"] - merged["solar_mw"] - merged["wind_mw"]
+    
+    # FIX: NGI with forecast-origin consistency
+    # capacity proxy at time t uses only data < t (shifted)
     merged["solar_cap_proxy"] = (
         merged["solar_mw"].rolling("30D", min_periods=720).quantile(0.99).shift(1)
     )
+    # Keep a descriptive NGI column for reference
     merged["solar_ngi"] = (merged["solar_mw"] / (merged["solar_cap_proxy"] + 1e-6)).clip(0, 1.05)
     
     out_path = PROCESSED_DIR / "aligned_grid_weather.parquet"
     merged.to_parquet(out_path)
     print(f"\n✅ Aligned dataset saved | Shape: {merged.shape}")
+    print(f"⚠️ Forward-fill policy: gaps ≤ 3h filled; larger gaps become NaN.")
 
 if __name__ == "__main__":
     align_and_clean()

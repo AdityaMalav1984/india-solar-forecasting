@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import holidays
 import pvlib
-from src.config import PROCESSED_DIR
+from src.config import PROCESSED_DIR, SOLAR_HUBS
 
 def get_indian_season(month: int) -> int:
     if month in (12, 1, 2): return 0
@@ -16,10 +16,17 @@ def engineer_features():
     times_ist = pd.DatetimeIndex(df.index)
     if times_ist.tz is None: times_ist = times_ist.tz_localize("Asia/Kolkata")
     else: times_ist = times_ist.tz_convert("Asia/Kolkata")
-    
     solar_times = times_ist + pd.Timedelta(minutes=30)
-    solpos = pvlib.solarposition.get_solarposition(time=solar_times, latitude=22.5, longitude=79.0)
-    df["SZA"] = solpos["zenith"].to_numpy()
+
+    # FIX: Compute weighted SZA across all 5 hub coordinates
+    print("Calculating weighted multi-hub SZA...")
+    sza_weighted = np.zeros(len(solar_times))
+    for name, info in SOLAR_HUBS.items():
+        solpos = pvlib.solarposition.get_solarposition(
+            time=solar_times, latitude=info["lat"], longitude=info["lon"]
+        )
+        sza_weighted += solpos["zenith"].to_numpy() * info["weight"]
+    df["SZA"] = sza_weighted
 
     ghi_cols = [c for c in df.columns if c.startswith("ghi_")]
     night_mask = df["SZA"] >= 90
@@ -32,6 +39,9 @@ def engineer_features():
 
     eps = 1e-5
     df["cloud_attenuation_ratio"] = (df["ALLSKY_SFC_SW_DWN"] / (df["CLRSKY_SFC_SW_DWN"] + eps)).clip(0, 1.2)
+    
+    # FIX: Documented as custom Ross/Sandia proxy (not pvlib NOCT model)
+    # Reference: Ross (1976), Sandia PV Array Performance Model
     df["pv_cell_temp_c"] = df["T2M"] + ((45.0 - 20.0) / 800.0) * df["ALLSKY_SFC_SW_DWN"] - 0.5 * df["WS10M"]
     df["is_daylight"] = (df["SZA"] < 88.0).astype(int)
 

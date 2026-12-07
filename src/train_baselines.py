@@ -26,12 +26,22 @@ def prepare_horizon_data(df, target, h):
     X_past = df[PAST_FEATURES]
     X_future = df[ORACLE_FUTURE_FEATURES].shift(-h)
     data = pd.concat([X_past, X_future], axis=1)
-    data["y_true"]          = df[target].shift(-h)
-    data["y_persist"]       = df[target].shift(24 - h)
+    
+    if target == "solar_ngi":
+        # FIX: Forecast-origin consistency for target
+        # Target uses capacity proxy at t (forecast origin), NOT at t+h
+        data["y_true"] = df["solar_mw"].shift(-h) / (df["solar_cap_proxy"] + 1e-6)
+        data["y_true"] = data["y_true"].clip(0, 1.05)
+        # Seasonal-naive persistence: same hour yesterday, same denominator
+        data["y_persist"] = df["solar_mw"].shift(-h + 24) / (df["solar_cap_proxy"] + 1e-6)
+        data["y_persist"] = data["y_persist"].clip(0, 1.05)
+    else:
+        data["y_true"] = df[target].shift(-h)
+        data["y_persist"] = df[target].shift(-h + 24)  # seasonal-naive
+    
     data["target_season"]   = df["indian_season"].shift(-h)
     data["target_daylight"] = df["is_daylight"].shift(-h)
     data["target_time"]     = data.index + pd.Timedelta(hours=h)
-    # Drop NaNs only now, after shifts are applied on continuous hourly data
     return data.dropna()
 
 def split_by_target_time(h_df):
@@ -65,7 +75,7 @@ def run_baselines():
             norm = 1.0 if target == "solar_ngi" else float(tr["y_true"].mean())
 
             p_df = evaluate_by_regime(te.y_true.values, te.y_persist.values, te.target_season.values, y_persist=te.y_persist.values, norm_factor=norm, index=te.index)
-            p_df["Model"] = "Persistence_24h"; p_df["Target"] = target; p_df["Horizon_h"] = h
+            p_df["Model"] = "Seasonal_Naive_24h"; p_df["Target"] = target; p_df["Horizon_h"] = h
             regimes.append(p_df)
 
             model = lgb.LGBMRegressor(

@@ -8,7 +8,6 @@ import lightning.pytorch as pl
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_forecasting import TimeSeriesDataSet, TemporalFusionTransformer
 from pytorch_forecasting.data import GroupNormalizer
-from pytorch_forecasting.data.encoders import NaNLabelEncoder
 from pytorch_forecasting.metrics import QuantileLoss
 import matplotlib.pyplot as plt
 
@@ -30,25 +29,9 @@ def prepare_df(df):
     df = df.sort_index().copy()
     df = df.dropna().copy()
     
-    # Segment into contiguous blocks
-    df["segment_id"] = (df.index.to_series().diff() != pd.Timedelta(hours=1)).cumsum()
+    # Single group ID + allow_missing_timesteps=True handles gaps
+    df["group_id"] = "india_grid"
     
-    # Drop segments shorter than ENCODER_LEN + PRED_LEN + buffer
-    min_len = ENCODER_LEN + PRED_LEN + 10
-    seg_counts = df.groupby("segment_id").size()
-    valid_segs = seg_counts[seg_counts >= min_len].index
-    df = df[df["segment_id"].isin(valid_segs)].copy()
-    
-    print(f"  - Retained {len(valid_segs)} segments with >= {min_len} hours")
-    print(f"  - Dropped {(seg_counts < min_len).sum()} short segments")
-    
-    df["group_id"] = "seq_" + df["segment_id"].astype(str)
-    df = df.drop(columns=["segment_id"])
-    
-    # Single normalization group (shared stats across all segments)
-    df["static_group"] = "india"
-    
-    # Global time_idx (epoch hours from start) for timestamp mapping
     df["timestamp"] = df.index
     df["time_idx"] = ((df.index - df.index.min()).total_seconds() // 3600).astype(int)
     
@@ -57,20 +40,17 @@ def prepare_df(df):
     
     # Preflight
     train_end = pd.Timestamp(TRAIN_END)
-    train_groups = set(df.loc[df.timestamp <= train_end, "group_id"])
-    future_groups = set(df.loc[df.timestamp > train_end, "group_id"])
-    unseen = future_groups - train_groups
-    print(f"  - Train groups: {len(train_groups)}, Unseen val/test groups: {len(unseen)}")
-    print(f"  - (Unseen groups will be encoded as 'nan' via NaNLabelEncoder)")
+    n_train = (df.timestamp <= train_end).sum()
+    n_total = len(df)
+    print(f"  - Train rows: {n_train}, Total: {n_total}")
+    print(f"  - Time gaps present: {(df.time_idx.diff().dropna() > 1).sum()}")
     
     return df.reset_index(drop=True)
 
 def build_dataloaders(df):
     train_end = pd.Timestamp(TRAIN_END); val_end = pd.Timestamp(VAL_END)
-    
-    train_df = df[df.timestamp <= train_end]
-    val_df = df[(df.timestamp > train_end) & (df.timestamp <= val_end)]
-    test_df = df[df.timestamp > val_end]
+    tr_cut = int(df.loc[df.timestamp <= train_end, "time_idx"].max())
+    va_cut = int(df.loc[df.timestamp <= val_end, "time_idx"].max())
 
     known_real = [
         "time_idx","ALLSKY_SFC_SW_DWN","CLRSKY_SFC_SW_DWN","ALLSKY_KT","SZA","T2M","RH2M","WS10M","PRECTOTCORR",
@@ -79,12 +59,8 @@ def build_dataloaders(df):
     ]
     known_cat = ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]
     unk_real  = [TARGET, "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h"]
-    
-    # Encoders to handle unseen segment groups in val/test
-    cat_encoders = {
-        "group_id": NaNLabelEncoder(add_nan=True),
-        "static_group": NaNLabelEncoder(add_nan=True),
-    }
+
+    train_df = df[df.time_idx <= tr_cut].copy()
 
     train_ds = TimeSeriesDataSet(
         train_df, time_idx="time_idx", target=TARGET, group_ids=["group_id"],
@@ -92,14 +68,21 @@ def build_dataloaders(df):
         min_prediction_length=PRED_LEN, max_prediction_length=PRED_LEN,
         time_varying_known_categoricals=known_cat, time_varying_known_reals=known_real,
         time_varying_unknown_reals=unk_real,
-        target_normalizer=GroupNormalizer(groups=["static_group"], transformation=None),
-        categorical_encoders=cat_encoders,
+        target_normalizer=GroupNormalizer(groups=["group_id"], transformation=None),
         add_relative_time_idx=True, add_target_scales=True, add_encoder_length=True,
-        allow_missing_timesteps=False  # Guaranteed by segments
+        allow_missing_timesteps=True,  # Handles time_idx gaps
     )
     
-    val_ds = TimeSeriesDataSet.from_dataset(train_ds, val_df, predict=False, stop_randomization=True)
-    test_ds = TimeSeriesDataSet.from_dataset(train_ds, test_df, predict=False, stop_randomization=True)
+    # FIX: Build val/test from FULL df with min_prediction_idx
+    # This preserves 72h encoder history across the split boundary
+    val_ds = TimeSeriesDataSet.from_dataset(
+        train_ds, df, predict=False, stop_randomization=True,
+        min_prediction_idx=tr_cut + 1
+    )
+    test_ds = TimeSeriesDataSet.from_dataset(
+        train_ds, df, predict=False, stop_randomization=True,
+        min_prediction_idx=va_cut + 1
+    )
 
     tl = train_ds.to_dataloader(train=True,  batch_size=128, num_workers=0)
     vl = val_ds.to_dataloader(  train=False, batch_size=256, num_workers=0)
@@ -142,12 +125,25 @@ def run_single_seed(seed, df, max_epochs=15):
         p10, p50, p90 = q[:, i, 0], q[:, i, 1], q[:, i, 2]
         p10, p50, p90 = (np.clip(x, 0, 1.05) for x in (p10, p50, p90))
         
-        eval_times = pd.DatetimeIndex([ts_map[idx] for idx in decoder_time_idx[:, i]])
-        m = compute_metrics(yt, p50, norm_factor=1.0, index=eval_times)
+        # Only evaluate predictions for which decoder timestamp exists in original data
+        # (excludes any synthetic rows if any snuck in via allow_missing_timesteps)
+        valid_mask = np.array([idx in ts_map for idx in decoder_time_idx[:, i]])
+        if not valid_mask.all():
+            print(f"  - Warning: {h}h horizon has {(~valid_mask).sum()} invalid decoder timestamps")
         
-        picp = float(np.mean((yt >= p10) & (yt <= p90)) * 100)
-        mpiw = float(np.mean(p90 - p10))
-        pb = float(np.mean([_pinball(yt, p10, .1), _pinball(yt, p50, .5), _pinball(yt, p90, .9)]))
+        eval_times = pd.DatetimeIndex([ts_map[idx] for idx, valid in zip(decoder_time_idx[:, i], valid_mask) if valid])
+        yt_v = yt[valid_mask]
+        p50_v = p50[valid_mask]
+        
+        m = compute_metrics(yt_v, p50_v, norm_factor=1.0, index=eval_times)
+        
+        picp = float(np.mean((yt_v >= p10[valid_mask]) & (yt_v <= p90[valid_mask])) * 100)
+        mpiw = float(np.mean(p90[valid_mask] - p10[valid_mask]))
+        pb = float(np.mean([
+            _pinball(yt_v, p10[valid_mask], .1), 
+            _pinball(yt_v, p50_v, .5), 
+            _pinball(yt_v, p90[valid_mask], .9)
+        ]))
         
         rows.append({
             "Model": "TFT_Quantile", "Target": TARGET, "Horizon_h": h, "Seed": seed,
