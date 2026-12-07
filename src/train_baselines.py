@@ -11,21 +11,15 @@ HORIZONS = [1, 6, 24]
 TARGETS  = ["solar_ngi", "net_load_mw"] 
 
 PAST_FEATURES = [
-    "solar_ngi_lag_1", "solar_ngi_lag_2", "solar_ngi_lag_3",
-    "solar_ngi_lag_24", "solar_ngi_lag_168",
-    "net_load_lag_1", "net_load_lag_2", "net_load_lag_3",
-    "net_load_lag_24", "net_load_lag_168",
+    "solar_ngi_lag_1", "solar_ngi_lag_2", "solar_ngi_lag_3", "solar_ngi_lag_24", "solar_ngi_lag_168",
+    "net_load_lag_1", "net_load_lag_2", "net_load_lag_3", "net_load_lag_24", "net_load_lag_168",
     "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h",
 ]
-
 ORACLE_FUTURE_FEATURES = [
-    "ALLSKY_SFC_SW_DWN","CLRSKY_SFC_SW_DWN","ALLSKY_KT","SZA",
-    "T2M","RH2M","WS10M","PRECTOTCORR",
-    "ghi_bhadla_rj","ghi_khavda_gj","ghi_pavagada_ka",
-    "ghi_rewa_mp","ghi_kurnool_ap",
+    "ALLSKY_SFC_SW_DWN","CLRSKY_SFC_SW_DWN","ALLSKY_KT","SZA","T2M","RH2M","WS10M","PRECTOTCORR",
+    "ghi_bhadla_rj","ghi_khavda_gj","ghi_pavagada_ka","ghi_rewa_mp","ghi_kurnool_ap",
     "cloud_attenuation_ratio","pv_cell_temp_c","is_daylight",
-    "hour_sin","hour_cos","doy_sin","doy_cos",
-    "indian_season","is_sunday","is_indian_holiday",
+    "hour_sin","hour_cos","doy_sin","doy_cos","indian_season","is_sunday","is_indian_holiday",
 ]
 
 def prepare_horizon_data(df, target, h):
@@ -37,6 +31,7 @@ def prepare_horizon_data(df, target, h):
     data["target_season"]   = df["indian_season"].shift(-h)
     data["target_daylight"] = df["is_daylight"].shift(-h)
     data["target_time"]     = data.index + pd.Timedelta(hours=h)
+    # Drop NaNs only now, after shifts are applied on continuous hourly data
     return data.dropna()
 
 def split_by_target_time(h_df):
@@ -67,13 +62,9 @@ def run_baselines():
             h_df = prepare_horizon_data(df, target, h)
             tr, va, te = split_by_target_time(h_df)
 
-            # --- FIX: Use tr["y_true"] to avoid KeyError ---
             norm = 1.0 if target == "solar_ngi" else float(tr["y_true"].mean())
 
-            p_df = evaluate_by_regime(
-                te.y_true.values, te.y_persist.values, te.target_season.values,
-                y_persist=te.y_persist.values, norm_factor=norm, index=te.index
-            )
+            p_df = evaluate_by_regime(te.y_true.values, te.y_persist.values, te.target_season.values, y_persist=te.y_persist.values, norm_factor=norm, index=te.index)
             p_df["Model"] = "Persistence_24h"; p_df["Target"] = target; p_df["Horizon_h"] = h
             regimes.append(p_df)
 
@@ -82,20 +73,14 @@ def run_baselines():
                 num_leaves=63, colsample_bytree=0.8, subsample=0.8, subsample_freq=1,
                 random_state=RANDOM_SEED, n_jobs=-1, verbose=-1,
             )
-            model.fit(
-                tr[feats], tr.y_true, eval_set=[(va[feats], va.y_true)], eval_metric="rmse",
-                callbacks=[lgb.early_stopping(50, verbose=False), lgb.log_evaluation(0)],
-            )
+            model.fit(tr[feats], tr.y_true, eval_set=[(va[feats], va.y_true)], eval_metric="rmse", callbacks=[lgb.early_stopping(50, verbose=False), lgb.log_evaluation(0)])
             
             preds = model.predict(te[feats])
             if target == "solar_ngi":
                 preds = np.clip(preds, 0, 1.05)
                 preds = np.where(te.target_daylight.values == 0, 0.0, preds)
 
-            l_df = evaluate_by_regime(
-                te.y_true.values, preds, te.target_season.values,
-                y_persist=te.y_persist.values, norm_factor=norm, index=te.index
-            )
+            l_df = evaluate_by_regime(te.y_true.values, preds, te.target_season.values, y_persist=te.y_persist.values, norm_factor=norm, index=te.index)
             l_df["Model"] = "LightGBM"; l_df["Target"] = target; l_df["Horizon_h"] = h
             regimes.append(l_df)
 

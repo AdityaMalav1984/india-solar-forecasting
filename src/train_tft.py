@@ -27,8 +27,11 @@ def _pinball(y, p, q):
 
 def prepare_df(df):
     df = df.sort_index().copy()
+    # Drop NaNs here so PyTorch Forecasting doesn't crash on inputs
+    df = df.dropna().copy()
+    
     df["timestamp"] = df.index
-    # FIX: Strict epoch-based time_idx
+    # Build time_idx based on actual hours elapsed from start
     df["time_idx"] = ((df.index - df.index.min()).total_seconds() // 3600).astype(int)
     df["group_id"] = "india_grid"
     for c in ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]:
@@ -41,10 +44,9 @@ def build_dataloaders(df):
     va_cut = int(df.loc[df.timestamp <= val_end, "time_idx"].max())
 
     known_real = [
-        "time_idx","ALLSKY_SFC_SW_DWN","CLRSKY_SFC_SW_DWN","ALLSKY_KT","SZA",
-        "T2M","RH2M","WS10M","PRECTOTCORR","ghi_bhadla_rj","ghi_khavda_gj","ghi_pavagada_ka",
-        "ghi_rewa_mp","ghi_kurnool_ap","cloud_attenuation_ratio","pv_cell_temp_c",
-        "hour_sin","hour_cos","doy_sin","doy_cos",
+        "time_idx","ALLSKY_SFC_SW_DWN","CLRSKY_SFC_SW_DWN","ALLSKY_KT","SZA","T2M","RH2M","WS10M","PRECTOTCORR",
+        "ghi_bhadla_rj","ghi_khavda_gj","ghi_pavagada_ka","ghi_rewa_mp","ghi_kurnool_ap",
+        "cloud_attenuation_ratio","pv_cell_temp_c","hour_sin","hour_cos","doy_sin","doy_cos",
     ]
     known_cat = ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]
     unk_real  = [TARGET, "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h"]
@@ -57,6 +59,7 @@ def build_dataloaders(df):
         time_varying_unknown_reals=unk_real,
         target_normalizer=GroupNormalizer(groups=["group_id"], transformation=None),
         add_relative_time_idx=True, add_target_scales=True, add_encoder_length=True,
+        allow_missing_timesteps=True # IMPORTANT: Handle gaps
     )
     
     val_ds = TimeSeriesDataSet.from_dataset(train_ds, df[(df.time_idx > tr_cut - ENCODER_LEN) & (df.time_idx <= va_cut)], predict=False, stop_randomization=True)
@@ -92,7 +95,6 @@ def run_single_seed(seed, df, max_epochs=15):
     q = raw.output.cpu().numpy()
     y = raw.y[0].cpu().numpy()
     
-    # FIX: Extract actual decoder time indices for RRE
     raw_out = best.predict(sl, mode="raw", return_x=True)
     decoder_time_idx = raw_out.x["decoder_time_idx"].cpu().numpy()
     ts_map = dict(zip(df["time_idx"], df["timestamp"]))
@@ -104,7 +106,6 @@ def run_single_seed(seed, df, max_epochs=15):
         p10, p50, p90 = q[:, i, 0], q[:, i, 1], q[:, i, 2]
         p10, p50, p90 = (np.clip(x, 0, 1.05) for x in (p10, p50, p90))
         
-        # FIX: Map time_idx back to actual timestamps
         eval_times = pd.DatetimeIndex([ts_map[idx] for idx in decoder_time_idx[:, i]])
         m = compute_metrics(yt, p50, norm_factor=1.0, index=eval_times)
         
@@ -119,7 +120,6 @@ def run_single_seed(seed, df, max_epochs=15):
     return pd.DataFrame(rows), best
 
 def main():
-    print("Loading data...")
     df = prepare_df(pd.read_parquet(PROCESSED_DIR / "model_ready_dataset.parquet"))
     
     seeds = [42, 1, 2025] 

@@ -31,63 +31,46 @@ def load_combined_file(path):
         "demand_mw": pd.to_numeric(df["Demand (MW)"], errors="coerce"),
     }).dropna(subset=["timestamp"])
 
-def validate_hourly_index(df):
-    if not df.index.is_monotonic_increasing:
-        raise ValueError("Timestamps are not sorted.")
-    if df.index.has_duplicates:
-        raise ValueError("Duplicate timestamps found.")
-    gaps = df.index.to_series().diff().dropna()
-    invalid = gaps != pd.Timedelta(hours=1)
-    if invalid.any():
-        print(f"  - Found {invalid.sum()} non-hourly gaps. Continuity preserved with NaNs.")
-    print("  - Hourly continuity validated.")
-    return df
-
 def align_and_clean():
     files = sorted(RAW_DIR.glob("*.xlsx"))
     frames = []
-    print("Loading Excel files...")
     for p in files:
         if p.name.startswith("~$"): continue
         df = load_combined_file(p) if "2024" in p.name else load_monthly_file(p)
         frames.append(df)
-        print(f"  - Loaded {p.name}: {len(df)} rows")
 
-    print("\nCombining and resampling grid data...")
     grid = pd.concat(frames).sort_values("timestamp").set_index("timestamp")
     grid = grid[~grid.index.duplicated(keep="first")]
     grid["solar_mw"] = grid["solar_mw"].clip(lower=0.0)
     
     hourly = grid.resample("h", label="left", closed="left").mean()
     hourly = hourly.asfreq("h") # Insert NaNs for missing hours
+    
     for c in ["solar_mw", "wind_mw", "demand_mw"]:
-        hourly[c] = hourly[c].ffill(limit=3) # Causal fill for grid data
+        hourly[c] = hourly[c].ffill(limit=3) 
     
-    print("Merging with NASA POWER Weather data...")
     weather = pd.read_parquet(PROCESSED_DIR / "nasa_power_weighted_utc.parquet")
-    
-    # Convert NASA UTC to IST and align interval
     weather.index = weather.index.tz_localize("UTC").tz_convert("Asia/Kolkata").tz_localize(None)
     weather.index = (weather.index + pd.Timedelta(minutes=30)).floor("h")
         
     merged = hourly.join(weather, how="inner")
-    merged = validate_hourly_index(merged)
     
-    print("Calculating Net Load and NGI targets...")
+    gaps = merged.index.to_series().diff().dropna()
+    if (gaps != pd.Timedelta(hours=1)).any():
+        print(f"  - Warning: Found {(gaps != pd.Timedelta(hours=1)).sum()} gaps in merged index.")
+        print("  - Enforcing strict hourly continuity (Do NOT drop rows).")
+        merged = merged.asfreq("h")
+    
     merged["net_load_mw"] = merged["demand_mw"] - merged["solar_mw"] - merged["wind_mw"]
     
     merged["solar_cap_proxy"] = (
-        merged["solar_mw"]
-        .rolling("30D", min_periods=168)
-        .quantile(0.99)
-        .shift(1)
+        merged["solar_mw"].rolling("30D", min_periods=168).quantile(0.99).shift(1)
     )
     merged["solar_ngi"] = (merged["solar_mw"] / (merged["solar_cap_proxy"] + 1e-6)).clip(0, 1.05)
     
     out_path = PROCESSED_DIR / "aligned_grid_weather.parquet"
     merged.to_parquet(out_path)
-    
-    print(f"\n✅ Aligned dataset saved to {out_path} | Shape: {merged.shape} | Range: {merged.index.min()} to {merged.index.max()}")
+    print(f"\n✅ Aligned dataset saved | Shape: {merged.shape}")
 
 if __name__ == "__main__":
     align_and_clean()
