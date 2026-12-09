@@ -18,8 +18,12 @@ def get_indian_season(month):
 
 def impute_radiation_daylight_safe(series, night_mask, max_gap_hours=3):
     """
-    - Nighttime NaN → 0.0.
-    - Daytime NaN → ffill only from daytime observations.
+    Daylight-safe radiation imputation.
+
+    - Nighttime NaN  → 0.0 (physical: no solar irradiance at night).
+    - Daytime NaN    → forward-fill only from DAYTIME observations.
+                       Nighttime zeros never leak into missing daytime values.
+    - Forward-fill is bounded by max_gap_hours.
     """
     result = series.copy()
     night_mask = pd.Series(night_mask, index=series.index).astype(bool)
@@ -63,12 +67,20 @@ def engineer_features():
 
     for col in ["T2M", "RH2M", "WS10M"]:
         df[col] = df[col].ffill(limit=MAX_WEATHER_GAP_HOURS)
-    # PRECTOTCORR: no ffill (accumulation variable)
+
+    # Precip is hourly accumulation. It is NOT forward-filled (which would
+    # duplicate rainfall into subsequent hours). Missing hours are treated
+    # as no reported rain, which is the conservative interpretation for
+    # NASA POWER reanalysis. We also retain an explicit `precip_missing`
+    # flag so downstream users can distinguish observed-from-imputed.
+    df["precip_missing"] = df["PRECTOTCORR"].isna().astype(int)
+    df["PRECTOTCORR"] = df["PRECTOTCORR"].fillna(0.0)
 
     eps = 1e-5
     df["cloud_attenuation_ratio"] = (
         df["ALLSKY_SFC_SW_DWN"] / (df["CLRSKY_SFC_SW_DWN"] + eps)
     ).clip(0, 1.2)
+
     df["pv_temperature_proxy_c"] = (
         df["T2M"] + ((45.0 - 20.0) / 800.0) * df["ALLSKY_SFC_SW_DWN"] - 0.5 * df["WS10M"]
     )
@@ -81,7 +93,8 @@ def engineer_features():
     df["solar_ramp_3h"] = df["solar_ngi"].shift(1) - df["solar_ngi"].shift(4)
     df["kt_volatility_6h"] = df["ALLSKY_KT"].rolling(6, min_periods=6).std()
 
-    hour = df.index.hour; doy = df.index.dayofyear
+    hour = df.index.hour
+    doy = df.index.dayofyear
     df["hour_sin"] = np.sin(2 * np.pi * hour / 24.0)
     df["hour_cos"] = np.cos(2 * np.pi * hour / 24.0)
     df["doy_sin"] = np.sin(2 * np.pi * doy / 365.25)
@@ -93,7 +106,12 @@ def engineer_features():
 
     out = PROCESSED_DIR / "model_ready_dataset.parquet"
     df.to_parquet(out)
+
+    total = len(df)
+    train_mask = df.index <= pd.Timestamp("2023-12-31 23:00:00")
+    train_complete = df[train_mask].dropna().shape[0]
     print(f"\n✅ {out} | shape={df.shape}")
+    print(f"   Train-period rows: {train_mask.sum()}, complete after dropna: {train_complete}")
 
 
 if __name__ == "__main__":

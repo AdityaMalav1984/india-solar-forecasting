@@ -67,6 +67,11 @@ def detect_source_frequency_minutes(df):
 
 
 def resolve_duplicate_timestamps(df, source_name):
+    """
+    - No duplicates: sorted as-is.
+    - Identical / complementary NaN: combine first non-null per column.
+    - Conflicting non-null: raise ValueError.
+    """
     if not isinstance(df.index, pd.DatetimeIndex):
         raise TypeError(f"{source_name}: expected DatetimeIndex")
     if not df.index.has_duplicates:
@@ -131,6 +136,7 @@ def resample_to_hourly(df, freq_minutes):
 
 
 def upsample_weather_to_15min(weather_ist):
+    """Upsample hourly weather to 15-min, bounded by MAX_WEATHER_GAP_HOURS."""
     if not isinstance(weather_ist.index, pd.DatetimeIndex):
         raise TypeError("Weather index must be a DatetimeIndex")
     if weather_ist.index.tz is None:
@@ -195,9 +201,28 @@ def align_and_clean():
     merged = hourly.join(weather_hourly, how="inner").asfreq("h")
     merged["net_load_mw"] = merged["demand_mw"] - merged["solar_mw"] - merged["wind_mw"]
 
+    # ------------------------------------------------------------------
+    # solar_cap_proxy: 30-day trailing 99th-percentile capacity proxy.
+    #
+    # To prevent scattered NaN in solar_mw from nulling out the entire
+    # rolling window (which cascades to solar_ngi → lags → dropna → empty
+    # training split), we:
+    #   1. Fill small causal gaps (≤3h) in the series used for the proxy.
+    #      The TARGET (solar_mw.shift(-h)) still uses UNFILLED solar_mw.
+    #   2. Relax min_periods from 720 (30 days) to 360 (15 days), so a
+    #      window is only invalid if <50% of hours are observed. A p99
+    #      estimated from 15 days of hourly data is statistically stable.
+    #   3. Shift by 1h so the proxy only uses information available at
+    #      the forecast origin (leak prevention).
+    # ------------------------------------------------------------------
+    solar_mw_for_cap = merged["solar_mw"].ffill(limit=3)
     merged["solar_cap_proxy"] = (
-        merged["solar_mw"].rolling("30D", min_periods=720).quantile(0.99).shift(1)
+        solar_mw_for_cap
+        .rolling("30D", min_periods=int(720 * 0.5))
+        .quantile(0.99)
+        .shift(1)
     )
+
     merged["solar_ngi"] = (
         merged["solar_mw"] / (merged["solar_cap_proxy"] + 1e-6)
     ).clip(0, 1.05)
@@ -205,7 +230,12 @@ def align_and_clean():
     out = PROCESSED_DIR / "aligned_grid_weather.parquet"
     merged.to_parquet(out)
     complete = merged[["solar_mw", "wind_mw", "demand_mw"]].notna().all(axis=1).sum()
-    print(f"\n✅ {out} | shape={merged.shape} | complete={complete}/{len(merged)}")
+    cap_valid = merged["solar_cap_proxy"].notna().sum()
+    ngi_valid = merged["solar_ngi"].notna().sum()
+    print(f"\n✅ {out} | shape={merged.shape}")
+    print(f"   complete-target: {complete}/{len(merged)}")
+    print(f"   cap_proxy valid: {cap_valid}/{len(merged)}")
+    print(f"   solar_ngi valid: {ngi_valid}/{len(merged)}")
 
 
 if __name__ == "__main__":
