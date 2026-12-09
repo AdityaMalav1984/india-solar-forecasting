@@ -67,11 +67,6 @@ def detect_source_frequency_minutes(df):
 
 
 def resolve_duplicate_timestamps(df, source_name):
-    """
-    - No duplicates: sorted as-is.
-    - Identical / complementary NaN: combine first non-null per column.
-    - Conflicting non-null: raise ValueError.
-    """
     if not isinstance(df.index, pd.DatetimeIndex):
         raise TypeError(f"{source_name}: expected DatetimeIndex")
     if not df.index.has_duplicates:
@@ -107,8 +102,9 @@ def resample_to_hourly(df, freq_minutes):
     out.index.name = "timestamp"
 
     for col in ["solar_mw", "wind_mw", "demand_mw"]:
+        if col not in df.columns:
+            continue
         if freq_minutes >= SOURCE_FREQ_HOURLY_THRESHOLD_MIN:
-            # Verify strict hour-beginning alignment
             misaligned_mask = (
                 (df.index.minute != 0)
                 | (df.index.second != 0)
@@ -135,7 +131,6 @@ def resample_to_hourly(df, freq_minutes):
 
 
 def upsample_weather_to_15min(weather_ist):
-    """Upsample hourly weather to 15-min, bounded by MAX_WEATHER_GAP_HOURS."""
     if not isinstance(weather_ist.index, pd.DatetimeIndex):
         raise TypeError("Weather index must be a DatetimeIndex")
     if weather_ist.index.tz is None:
@@ -145,7 +140,6 @@ def upsample_weather_to_15min(weather_ist):
     if weather_ist.index.has_duplicates:
         raise ValueError("Weather timestamps contain duplicates")
 
-    # NASA hourly UTC (:00) → IST :30. Enforce this post-conversion invariant.
     if not (
         (weather_ist.index.minute == 30).all()
         and (weather_ist.index.second == 0).all()
