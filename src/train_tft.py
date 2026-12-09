@@ -1,4 +1,4 @@
-"""TFT trained on raw MW; origin-aligned NGI at evaluation."""
+"""TFT trained on pre-scaled solar_mw; origin-aligned NGI at evaluation."""
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -8,7 +8,7 @@ import torch
 import lightning.pytorch as pl
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_forecasting import TimeSeriesDataSet, TemporalFusionTransformer
-from pytorch_forecasting.data.encoders import NaNLabelEncoder, EncoderNormalizer
+from pytorch_forecasting.data.encoders import NaNLabelEncoder, TorchNormalizer
 from pytorch_forecasting.metrics import QuantileLoss
 import matplotlib.pyplot as plt
 
@@ -26,7 +26,7 @@ TFT_DIR.mkdir(parents=True, exist_ok=True)
 ENCODER_LEN = 72
 PRED_LEN = 24
 QUANTILES = [0.1, 0.5, 0.9]
-TARGET = "solar_mw"
+TARGET = "solar_scaled"   # pre-scaled target; inverted to MW at evaluation
 MIN_SEGMENT_LEN = ENCODER_LEN + PRED_LEN + 10
 
 
@@ -91,7 +91,8 @@ def build_dataloaders(df):
     group_encoder = NaNLabelEncoder(add_nan=True).fit(df["group_id"].unique())
     cat_encoders = {"__group_id__group_id": group_encoder}
 
-    target_norm = EncoderNormalizer()
+    # Target is already pre-scaled → identity normalizer
+    target_norm = TorchNormalizer(method="identity")
 
     assert_splits_nonempty(
         df[df.timestamp <= train_end],
@@ -99,15 +100,8 @@ def build_dataloaders(df):
         df[df.timestamp > val_end],
     )
 
-    # ------------------------------------------------------------------
-    # Template dataset — fits the categorical encoder on ALL segments
-    # (train + val + test) so unseen-group errors cannot occur.
-    #
-    # `max_prediction_idx` does NOT exist in PyTorch Forecasting 1.0.0.
-    # Enforcing the upper decoder bound is done by truncating the
-    # DataFrame passed to `from_dataset`: the decoder cannot predict
-    # beyond the last row of the given data.
-    # ------------------------------------------------------------------
+    # Template dataset fitted on full df so categorical encoders see all segments.
+    # (max_prediction_idx is not accepted by __init__ in PF 1.0.0.)
     template_ds = TimeSeriesDataSet(
         df,
         time_idx="time_idx", target=TARGET, group_ids=["group_id"],
@@ -123,15 +117,9 @@ def build_dataloaders(df):
         allow_missing_timesteps=False,
     )
 
-    # ------------------------------------------------------------------
-    # Split datasets.
-    #   train: data truncated at tr_cut; min_prediction_idx=0.
-    #   val:   data truncated at va_cut (encoder sees train+val history);
-    #          min_prediction_idx=tr_cut+1.
-    #   test:  full data (encoder sees all history); min_prediction_idx=va_cut+1.
-    # ------------------------------------------------------------------
+    # Split via DataFrame truncation + min_prediction_idx.
     train_df = df[df.time_idx <= tr_cut].copy()
-    val_df = df[df.time_idx <= va_cut].copy()
+    val_df   = df[df.time_idx <= va_cut].copy()
 
     train_ds = TimeSeriesDataSet.from_dataset(
         template_ds, train_df, predict=False, stop_randomization=True,
@@ -159,7 +147,7 @@ def build_dataloaders(df):
     return tl, vl, sl
 
 
-def run_single_seed(seed, df, max_epochs=15):
+def run_single_seed(seed, df, max_epochs=15, t_mean=0.0, t_std=1.0):
     pl.seed_everything(seed)
     print(f"\n--- Seed {seed} ---")
     tl, vl, sl = build_dataloaders(df)
@@ -186,8 +174,12 @@ def run_single_seed(seed, df, max_epochs=15):
     print(f"Evaluating seed {seed}...")
     best = TemporalFusionTransformer.load_from_checkpoint(ckpt.best_model_path)
     raw = best.predict(sl, mode="quantiles", return_y=True)
-    q_mw = raw.output.cpu().numpy()
-    y_mw = raw.y[0].cpu().numpy()
+    q_scaled = raw.output.cpu().numpy()
+    y_scaled = raw.y[0].cpu().numpy()
+
+    # ----- INVERT PRE-SCALING to recover MW -----
+    q_mw = q_scaled * t_std + t_mean
+    y_mw = y_scaled * t_std + t_mean
 
     raw_out = best.predict(sl, mode="raw", return_x=True)
     decoder_time_idx = raw_out.x["decoder_time_idx"].cpu().numpy()
@@ -273,10 +265,31 @@ def main():
     print("Preparing data...")
     df = prepare_df(pd.read_parquet(PROCESSED_DIR / "model_ready_dataset.parquet"))
 
+    # ---------------------------------------------------------------
+    # Pre-scale solar_mw using TRAIN-ONLY statistics.
+    #
+    # Rationale: EncoderNormalizer's per-window normalization is
+    # degenerate for solar (nighttime windows have std≈0), which
+    # collapses the predictive distribution and produces PICP@80 of
+    # ~28%. A single global pre-scale (train-only stats) followed by
+    # an identity normalizer in TFT gives a well-conditioned target.
+    # Inversion at evaluation recovers MW, which is then normalized
+    # by the origin cap_proxy into the origin-aligned NGI scale.
+    # ---------------------------------------------------------------
+    train_mask = df["timestamp"] <= pd.Timestamp(TRAIN_END)
+    t_mean = float(df.loc[train_mask, "solar_mw"].mean())
+    t_std  = float(df.loc[train_mask, "solar_mw"].std())
+    if not np.isfinite(t_std) or t_std <= 0:
+        raise ValueError(f"Invalid train std for solar_mw: {t_std}")
+    print(f"  - Target pre-scaling: train mean={t_mean:.2f}, std={t_std:.2f}")
+    df["solar_scaled"] = (df["solar_mw"] - t_mean) / t_std
+
     seeds = [42, 1, 2025]
     results, last_model = [], None
     for seed in seeds:
-        res, model = run_single_seed(seed, df, max_epochs=15)
+        res, model = run_single_seed(
+            seed, df, max_epochs=15, t_mean=t_mean, t_std=t_std
+        )
         results.append(res)
         last_model = model
 
