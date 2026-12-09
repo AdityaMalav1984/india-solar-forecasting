@@ -108,10 +108,20 @@ def resample_to_hourly(df, freq_minutes):
 
     for col in ["solar_mw", "wind_mw", "demand_mw"]:
         if freq_minutes >= SOURCE_FREQ_HOURLY_THRESHOLD_MIN:
-            series = df[col].reindex(out.index)
-            if series.isna().all():
-                series = df[col].resample("h").mean()
-            out[col] = series
+            # Verify strict hour-beginning alignment
+            misaligned_mask = (
+                (df.index.minute != 0)
+                | (df.index.second != 0)
+                | (df.index.microsecond != 0)
+            )
+            if misaligned_mask.any():
+                bad = df.index[misaligned_mask][:5]
+                raise ValueError(
+                    f"Column '{col}': {misaligned_mask.sum()} timestamps "
+                    f"not aligned to exact hour (hour-beginning assumed). "
+                    f"Examples: {list(bad)}. Refusing to silently drop observations."
+                )
+            out[col] = df[col].reindex(out.index)
         else:
             one_min = df[col].resample("1min").last()
             limit = max(1, int(round(freq_minutes)))
@@ -134,6 +144,16 @@ def upsample_weather_to_15min(weather_ist):
         raise ValueError("Weather timestamps must be sorted")
     if weather_ist.index.has_duplicates:
         raise ValueError("Weather timestamps contain duplicates")
+
+    # NASA hourly UTC (:00) → IST :30. Enforce this post-conversion invariant.
+    if not (
+        (weather_ist.index.minute == 30).all()
+        and (weather_ist.index.second == 0).all()
+        and (weather_ist.index.microsecond == 0).all()
+    ):
+        raise ValueError(
+            "Expected NASA hourly timestamps at :30 IST after UTC-to-IST conversion"
+        )
 
     limit_15min = MAX_WEATHER_GAP_HOURS * 4
     return weather_ist.resample("15min").ffill(limit=limit_15min)

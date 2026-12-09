@@ -1,4 +1,4 @@
-"""TFT trained on raw MW; origin-aligned NGI at evaluation. Shared NGI helper."""
+"""TFT trained on raw MW; origin-aligned NGI at evaluation."""
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -93,11 +93,13 @@ def build_dataloaders(df):
         "static_group": static_encoder,
     }
 
+    # Target-row partitions (for split sanity only)
     train_target_rows = df[df.timestamp <= train_end].copy()
     val_target_rows = df[(df.timestamp > train_end) & (df.timestamp <= val_end)].copy()
     test_target_rows = df[df.timestamp > val_end].copy()
     assert_splits_nonempty(train_target_rows, val_target_rows, test_target_rows)
 
+    # Context-inclusive datasets for encoder windows
     train_df = train_target_rows.copy()
     val_df = df[df.timestamp <= val_end].copy()
     test_df = df.copy()

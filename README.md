@@ -9,17 +9,29 @@ Reproducible pipeline for 1h/6h/24h **solar (NGI)** and **net-load** forecasting
 ### Grid-India (POSOCO) — Mendeley `10.17632/y58jknpgs8.2`
 - **Span:** Sept 2021 – Jun 2025.
 - **Raw resolution:** mixed 5-min (2021–2022), 10-sec (2023), hourly (2024–2025).
-- **Frequency-aware aggregation:** per-file median delta selects the path. Sub-hourly files are 1-min resampled (bounded ffill = source frequency), then hourly-averaged requiring ≥80% minute coverage. Hourly files pass through.
+- **Frequency-aware aggregation:** per-file median delta selects the path. Sub-hourly files are 1-min resampled (bounded ffill = source frequency), then hourly-averaged requiring ≥80% minute coverage. Hourly files must be hour-beginning aligned; misaligned hourly timestamps raise `ValueError` (no silent dropping).
 - **Targets:** `solar_ngi`, `net_load_mw = demand − solar − wind`.
 - **Target imputation:** **None.** Missing targets stay NaN.
 - **Duplicate policy:** conflicting observed values at identical timestamps raise `ValueError`; identical or complementary-NaN duplicates resolved deterministically.
 
 ### NASA POWER — Hourly Point API
 - **Spatial fusion:** weighted average of 5 hubs (Bhadla 30%, Khavda 25%, Pavagada 20%, Rewa 12%, Kurnool 13%). Missing hubs renormalized per row.
-- **SZA:** not provided hourly; computed locally via `pvlib` per hub, capacity-weighted.
-- **Daylight:** `daylight_fraction` = weighted fraction of hubs with SZA < 88°; `all_hubs_dark` = fleet dark constraint.
-- **Interval alignment:** UTC hour-start → IST, 15-min upsample with `ffill(limit=MAX_WEATHER_GAP_HOURS * 4)` (= 12 bins = 3 h), then hourly mean.
-- **Weather imputation:** radiation daylight-safe (nighttime NaN → 0; daytime NaN → ffill only from daytime values); temperature/humidity/wind causal ffill ≤ 3h; **precipitation never forward-filled** (accumulation variable).
+- **SZA:** computed locally via `pvlib` per hub, capacity-weighted.
+- **Daylight:** `daylight_fraction` = weighted fraction of hubs with SZA < 88°; `all_hubs_dark` = fleet dark constraint (applied identically to LightGBM, Persistence, Seasonal-Naive, and TFT predictions).
+- **Interval alignment:** UTC hour-start → IST (timestamps at :30 enforced), 15-min upsample with `ffill(limit=MAX_WEATHER_GAP_HOURS * 4)` (= 12 bins = 3 h), then hourly mean.
+- **Weather imputation:** radiation daylight-safe (nighttime NaN → 0; daytime NaN → ffill only from daytime values); temperature/humidity/wind causal ffill ≤ 3h; **precipitation never forward-filled**.
+
+---
+
+## 🧪 Train / Validation / Test Splits
+
+Splits are by **target timestamp**, not forecast origin.
+
+| Split | Target timestamp range |
+|---|---|
+| Training | until `2023-12-31 23:00` |
+| Validation | `2024-01-01 00:00` → `2024-12-31 23:00` |
+| Testing | `2025-01-01 00:00` → `2025-06-30 23:00` |
 
 ---
 
@@ -37,7 +49,7 @@ $$\text{NGI}_{t,h} = \text{SolarMW}_{t+h} / \text{CapacityProxy}_t$$
 | LightGBM / Ablation | Origin-aligned NGI | Origin-aligned NGI |
 | TFT | **Raw `solar_mw`** (quantile loss) | Origin-aligned NGI (predicted MW ÷ origin `cap_proxy`) |
 
-The training loss objective differs by design (TFT requires a continuous target for quantile loss). Reported metrics share a common NGI scale, but the optimizers do not minimize the same loss. Documented as a methodological limitation.
+TFT is formulated to forecast raw MW, which is then converted to the origin-aligned NGI scale for a common-scale evaluation alongside the other models. The training objectives are not identical — this is a documented methodological limitation.
 
 ---
 
@@ -52,10 +64,10 @@ NASA POWER = retrospective reanalysis, not issued NWP. Target-time weather = **o
 - Rows with missing required features/targets are excluded.
 - Continuous hourly segments identified via index gaps; segments < 106h dropped.
 - Each segment gets a **unique group ID**.
-- Group encoders are **pre-fitted on all valid segment IDs**, passed via `"__group_id__group_id"` (PyTorch Forecasting 1.0.0 internal key). **No unseen-segment collapse.**
+- Group encoders **pre-fitted on all valid segment IDs**, passed via `"__group_id__group_id"` (PyTorch Forecasting 1.0.0 internal key). **No unseen-segment collapse.**
 - `static_group = "india"` provides a single shared normalization group.
 - Training data truncated at training boundary. Val/test retain historical context for encoder windows.
-- `allow_missing_timesteps = False` (contiguity guaranteed by segment filtering).
+- `allow_missing_timesteps = False`.
 - Decoder boundaries enforced via `assert_decoder_boundary` (uses `ds.decoded_index["time_idx_first_prediction"]` / `["time_idx_last"]`, with both min and max bounds).
 
 ---
@@ -66,7 +78,7 @@ NASA POWER = retrospective reanalysis, not issued NWP. Target-time weather = **o
 - **Seasonal-Naive:** `ŷ_{t+h} = y_{t+h-24}`.
 - **LightGBM:** direct multi-horizon on origin-aligned NGI.
 
-Baselines reported standalone (no self-skill).
+All three receive the **same `all_hubs_dark` zero constraint** before evaluation (for solar targets), so no model is unfairly advantaged or disadvantaged by post-processing. Baselines are reported standalone (no self-skill).
 
 ---
 
@@ -87,7 +99,7 @@ All metrics reject empty, length-mismatched, or non-finite inputs.
 india-solar-forecasting/
 ├── src/
 │   ├── config.py
-│   ├── targets.py            # Shared NGI normalization
+│   ├── targets.py
 │   ├── preflight.py
 │   ├── fetch_nasa_power.py
 │   ├── align_datasets.py
@@ -97,7 +109,7 @@ india-solar-forecasting/
 │   ├── run_ablation.py
 │   └── train_tft.py
 ├── tests/test_pipeline.py
-└── requirements.txt 
+└── requirements.txt
 ```
 
 ## How to Run the Pipeline
