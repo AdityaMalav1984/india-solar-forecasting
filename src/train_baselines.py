@@ -1,4 +1,4 @@
-"""LightGBM + Persistence/Seasonal-Naive using shared NGI helpers."""
+"""LightGBM + Persistence/Seasonal-Naive, all with dark-hub constraint applied to predictions."""
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
@@ -91,14 +91,32 @@ def run_baselines():
 
             norm = 1.0 if target == "solar_ngi" else float(tr["y_true"].abs().mean())
 
-            for name, col in [("Persistence", "y_persist"), ("Seasonal_Naive", "y_snaive")]:
+            # Persistence & Seasonal-Naive: SAME all_hubs_dark constraint as LightGBM/TFT
+            for name, col in [
+                ("Persistence", "y_persist"),
+                ("Seasonal_Naive", "y_snaive"),
+            ]:
+                baseline_pred = te[col].to_numpy(dtype=float).copy()
+                if target == "solar_ngi":
+                    baseline_pred = np.where(
+                        te["target_dark"].to_numpy() == 1,
+                        0.0,
+                        baseline_pred,
+                    )
                 b = evaluate_by_regime(
-                    te.y_true.values, te[col].values, te.target_season.values,
-                    y_persist=None, norm_factor=norm, index=te.index,
+                    te.y_true.values,
+                    baseline_pred,
+                    te.target_season.values,
+                    y_persist=None,
+                    norm_factor=norm,
+                    index=te.index,
                 )
-                b["Model"] = name; b["Target"] = target; b["Horizon_h"] = h
+                b["Model"] = name
+                b["Target"] = target
+                b["Horizon_h"] = h
                 regimes.append(b)
 
+            # LightGBM
             model = lgb.LGBMRegressor(
                 objective="regression", n_estimators=2000, learning_rate=0.03,
                 num_leaves=63, colsample_bytree=0.8, subsample=0.8, subsample_freq=1,
@@ -118,7 +136,9 @@ def run_baselines():
                 te.y_true.values, preds, te.target_season.values,
                 y_persist=te.y_persist.values, norm_factor=norm, index=te.index,
             )
-            l_df["Model"] = "LightGBM"; l_df["Target"] = target; l_df["Horizon_h"] = h
+            l_df["Model"] = "LightGBM"
+            l_df["Target"] = target
+            l_df["Horizon_h"] = h
             regimes.append(l_df)
 
             ov = l_df[l_df.Regime == "Overall"].iloc[0]

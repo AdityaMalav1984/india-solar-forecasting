@@ -93,13 +93,11 @@ def build_dataloaders(df):
         "static_group": static_encoder,
     }
 
-    # Target-row partitions (for split sanity only)
     train_target_rows = df[df.timestamp <= train_end].copy()
     val_target_rows = df[(df.timestamp > train_end) & (df.timestamp <= val_end)].copy()
     test_target_rows = df[df.timestamp > val_end].copy()
     assert_splits_nonempty(train_target_rows, val_target_rows, test_target_rows)
 
-    # Context-inclusive datasets for encoder windows
     train_df = train_target_rows.copy()
     val_df = df[df.timestamp <= val_end].copy()
     test_df = df.copy()
@@ -187,6 +185,11 @@ def run_single_seed(seed, df, max_epochs=15):
     encoder_end_idx = decoder_idx[:, 0] - 1
     cap_origin = lookup["solar_cap_proxy"].reindex(encoder_end_idx).to_numpy(dtype=float)
 
+    # Explicit validity check for origin capacity
+    valid_cap = np.isfinite(cap_origin) & (cap_origin > 0)
+    if not valid_cap.any():
+        raise ValueError("No valid positive origin capacity proxies for TFT evaluation")
+
     dark_lookup = lookup["all_hubs_dark"].reindex(decoder_idx.reshape(-1))
     if dark_lookup.isna().any():
         raise ValueError("Some decoder timestamps have no all_hubs_dark mapping")
@@ -197,11 +200,11 @@ def run_single_seed(seed, df, max_epochs=15):
     rows = []
     for h in (1, 6, 24):
         i = h - 1
-        valid = np.isfinite(cap_origin) & (cap_origin > 0)
+        valid = valid_cap.copy()
         if valid.sum() == 0:
             raise ValueError(f"No valid TFT evaluation windows for horizon {h}")
 
-        yt_mw = y_mw[valid, i].copy()  # Actual: unchanged
+        yt_mw = y_mw[valid, i].copy()  # Actual unchanged
         p10_mw = q_mw[valid, i, 0].copy()
         p50_mw = q_mw[valid, i, 1].copy()
         p90_mw = q_mw[valid, i, 2].copy()
