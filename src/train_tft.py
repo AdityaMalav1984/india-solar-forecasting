@@ -8,7 +8,7 @@ import torch
 import lightning.pytorch as pl
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_forecasting import TimeSeriesDataSet, TemporalFusionTransformer
-from pytorch_forecasting.data.encoders import NaNLabelEncoder, TorchNormalizer
+from pytorch_forecasting.data.encoders import NaNLabelEncoder, EncoderNormalizer
 from pytorch_forecasting.metrics import QuantileLoss
 import matplotlib.pyplot as plt
 
@@ -19,7 +19,7 @@ from src.preflight import (
     assert_decoder_boundary,
 )
 from src.targets import normalize_generation_mw_to_ngi
-from pytorch_forecasting.data.encoders import NaNLabelEncoder, EncoderNormalizer
+
 TFT_DIR = MODELS_DIR / "tft"
 TFT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -88,48 +88,32 @@ def build_dataloaders(df):
     known_cat = ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]
     unk_real  = [TARGET, "solar_ngi", "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h"]
 
-    # ----------------------------------------------------------------
-    # Encoder fit on ALL segments (train + val + test).
-    # Fit on ndarray (not list) — NaNLabelEncoder.fit() requires .dtype.
-    # ----------------------------------------------------------------
     group_encoder = NaNLabelEncoder(add_nan=True).fit(df["group_id"].unique())
     cat_encoders = {"__group_id__group_id": group_encoder}
 
-    # ----------------------------------------------------------------
-    # Target normalization: train-only stats (no val/test leakage).
-    # TorchNormalizer with pinned center/scale replaces GroupNormalizer
-    # because we have only one normalization group.
-    # ----------------------------------------------------------------
+    target_norm = EncoderNormalizer()
 
-    target_norm = TorchNormalizer(center=t_mean, scale=t_std, transformation=None)
-    print(f"  - Target normalizer: mean={t_mean:.2f}, std={t_std:.2f} (train only)")
-
-    # Split sanity check (target rows, not context rows)
     assert_splits_nonempty(
         df[df.timestamp <= train_end],
         df[(df.timestamp > train_end) & (df.timestamp <= val_end)],
         df[df.timestamp > val_end],
     )
 
-    # ----------------------------------------------------------------
-    # Build ALL datasets from full df.
-    # Split boundaries enforced via min/max_prediction_idx so that:
-    #   - encoder fits on every segment (no unseen-group KeyError)
-    #   - decoder start/end stay inside the intended period
-    #   - encoder lookback reaches back into preceding period as context
+    # ------------------------------------------------------------------
+    # Template dataset — fits the categorical encoder on ALL segments
+    # (train + val + test) so unseen-group errors cannot occur.
     #
-    # max_prediction_idx is the maximum *first prediction* index.
-    # Decoder end = first_prediction + PRED_LEN - 1, so:
-    #   max_prediction_idx = period_end - PRED_LEN + 1
-    # keeps the decoder strictly inside the period.
-    # ----------------------------------------------------------------
-    train_ds = TimeSeriesDataSet(
+    # `max_prediction_idx` does NOT exist in PyTorch Forecasting 1.0.0.
+    # Enforcing the upper decoder bound is done by truncating the
+    # DataFrame passed to `from_dataset`: the decoder cannot predict
+    # beyond the last row of the given data.
+    # ------------------------------------------------------------------
+    template_ds = TimeSeriesDataSet(
         df,
         time_idx="time_idx", target=TARGET, group_ids=["group_id"],
         min_encoder_length=ENCODER_LEN, max_encoder_length=ENCODER_LEN,
         min_prediction_length=PRED_LEN, max_prediction_length=PRED_LEN,
         min_prediction_idx=0,
-        max_prediction_idx=tr_cut - PRED_LEN + 1,
         time_varying_known_categoricals=known_cat,
         time_varying_known_reals=known_real,
         time_varying_unknown_reals=unk_real,
@@ -139,15 +123,27 @@ def build_dataloaders(df):
         allow_missing_timesteps=False,
     )
 
+    # ------------------------------------------------------------------
+    # Split datasets.
+    #   train: data truncated at tr_cut; min_prediction_idx=0.
+    #   val:   data truncated at va_cut (encoder sees train+val history);
+    #          min_prediction_idx=tr_cut+1.
+    #   test:  full data (encoder sees all history); min_prediction_idx=va_cut+1.
+    # ------------------------------------------------------------------
+    train_df = df[df.time_idx <= tr_cut].copy()
+    val_df = df[df.time_idx <= va_cut].copy()
+
+    train_ds = TimeSeriesDataSet.from_dataset(
+        template_ds, train_df, predict=False, stop_randomization=True,
+        min_prediction_idx=0,
+    )
     val_ds = TimeSeriesDataSet.from_dataset(
-        train_ds, df, predict=False, stop_randomization=True,
+        template_ds, val_df, predict=False, stop_randomization=True,
         min_prediction_idx=tr_cut + 1,
-        max_prediction_idx=va_cut - PRED_LEN + 1,
     )
     test_ds = TimeSeriesDataSet.from_dataset(
-        train_ds, df, predict=False, stop_randomization=True,
+        template_ds, df, predict=False, stop_randomization=True,
         min_prediction_idx=va_cut + 1,
-        max_prediction_idx=max_idx,
     )
 
     assert_decoder_boundary(train_ds, max_dec_idx=tr_cut,
