@@ -31,6 +31,11 @@ TARGET = "solar_mw"
 MIN_SEGMENT_LEN = ENCODER_LEN + PRED_LEN + 10
 
 
+def _pinball(y, p, q):
+    d = y - p
+    return float(np.mean(np.maximum(q * d, (q - 1.0) * d)))
+
+
 def prepare_df(df):
     df = df.sort_index().copy()
     df = df.dropna().copy()
@@ -85,8 +90,13 @@ def build_dataloaders(df):
     known_cat = ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]
     unk_real  = [TARGET, "solar_ngi", "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h"]
 
-    group_encoder = NaNLabelEncoder(add_nan=True).fit(df["group_id"].unique())
-    static_encoder = NaNLabelEncoder(add_nan=True).fit(["india"])
+    # ----------------------------------------------------------------------
+    # Encoders.
+    # NaNLabelEncoder.fit() requires array-like input (.dtype attribute).
+    # Use df[...].unique() (ndarray) instead of a bare Python list.
+    # ----------------------------------------------------------------------
+    group_encoder  = NaNLabelEncoder(add_nan=True).fit(df["group_id"].unique())
+    static_encoder = NaNLabelEncoder(add_nan=True).fit(df["static_group"].unique())
 
     cat_encoders = {
         "__group_id__group_id": group_encoder,
@@ -106,6 +116,7 @@ def build_dataloaders(df):
         train_df, time_idx="time_idx", target=TARGET, group_ids=["group_id"],
         min_encoder_length=ENCODER_LEN, max_encoder_length=ENCODER_LEN,
         min_prediction_length=PRED_LEN, max_prediction_length=PRED_LEN,
+        static_categoricals=["static_group"],          # <-- required for GroupNormalizer
         time_varying_known_categoricals=known_cat,
         time_varying_known_reals=known_real,
         time_varying_unknown_reals=unk_real,
@@ -218,7 +229,7 @@ def run_single_seed(seed, df, max_epochs=15):
         if valid.sum() == 0:
             raise ValueError(f"No valid TFT evaluation windows for horizon {h}")
 
-        yt_mw = y_mw[valid, i].copy()
+        yt_mw = y_mw[valid, i].copy()  # actual unchanged
         p10_mw = q_mw[valid, i, 0].copy()
         p50_mw = q_mw[valid, i, 1].copy()
         p90_mw = q_mw[valid, i, 2].copy()
