@@ -169,23 +169,37 @@ def run_single_seed(seed, df, max_epochs=15):
 
     raw_out = best.predict(sl, mode="raw", return_x=True)
     decoder_time_idx = raw_out.x["decoder_time_idx"].cpu().numpy()
-
-    lookup = df.set_index("time_idx").copy()
-    if not lookup.index.is_unique:
-        raise ValueError("time_idx must be unique for TFT evaluation")
-
     decoder_idx = decoder_time_idx.astype(np.int64)
+
+    # Defensive shape checks
     if decoder_idx.ndim != 2:
         raise ValueError(f"Unexpected decoder_time_idx shape: {decoder_idx.shape}")
     if decoder_idx.shape[1] != PRED_LEN:
         raise ValueError(
             f"Expected decoder length {PRED_LEN}, got {decoder_idx.shape[1]}"
         )
+    if q_mw.shape[0] != y_mw.shape[0] or q_mw.shape[0] != decoder_idx.shape[0]:
+        raise ValueError(
+            f"Batch mismatch: q_mw={q_mw.shape}, y_mw={y_mw.shape}, "
+            f"decoder_idx={decoder_idx.shape}"
+        )
+    if q_mw.shape[1] != PRED_LEN or y_mw.shape[1] != PRED_LEN:
+        raise ValueError(
+            f"Predictions have wrong PRED_LEN: "
+            f"q_mw={q_mw.shape}, y_mw={y_mw.shape}, expected {PRED_LEN}"
+        )
+    if q_mw.shape[2] != len(QUANTILES):
+        raise ValueError(
+            f"q_mw has {q_mw.shape[2]} quantiles, expected {len(QUANTILES)}"
+        )
+
+    lookup = df.set_index("time_idx").copy()
+    if not lookup.index.is_unique:
+        raise ValueError("time_idx must be unique for TFT evaluation")
 
     encoder_end_idx = decoder_idx[:, 0] - 1
     cap_origin = lookup["solar_cap_proxy"].reindex(encoder_end_idx).to_numpy(dtype=float)
 
-    # Explicit validity check for origin capacity
     valid_cap = np.isfinite(cap_origin) & (cap_origin > 0)
     if not valid_cap.any():
         raise ValueError("No valid positive origin capacity proxies for TFT evaluation")
@@ -204,7 +218,7 @@ def run_single_seed(seed, df, max_epochs=15):
         if valid.sum() == 0:
             raise ValueError(f"No valid TFT evaluation windows for horizon {h}")
 
-        yt_mw = y_mw[valid, i].copy()  # Actual unchanged
+        yt_mw = y_mw[valid, i].copy()
         p10_mw = q_mw[valid, i, 0].copy()
         p50_mw = q_mw[valid, i, 1].copy()
         p90_mw = q_mw[valid, i, 2].copy()

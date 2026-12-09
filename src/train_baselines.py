@@ -99,9 +99,7 @@ def run_baselines():
                 baseline_pred = te[col].to_numpy(dtype=float).copy()
                 if target == "solar_ngi":
                     baseline_pred = np.where(
-                        te["target_dark"].to_numpy() == 1,
-                        0.0,
-                        baseline_pred,
+                        te["target_dark"].to_numpy() == 1, 0.0, baseline_pred
                     )
                 b = evaluate_by_regime(
                     te.y_true.values,
@@ -132,9 +130,20 @@ def run_baselines():
                 preds = np.clip(preds, 0, 1.05)
                 preds = np.where(te.target_dark.values == 1, 0.0, preds)
 
+            # FIX: Constrain persistence reference used for skill score
+            persist_for_skill = te["y_persist"].to_numpy(dtype=float).copy()
+            if target == "solar_ngi":
+                persist_for_skill = np.where(
+                    te["target_dark"].to_numpy() == 1, 0.0, persist_for_skill
+                )
+
             l_df = evaluate_by_regime(
-                te.y_true.values, preds, te.target_season.values,
-                y_persist=te.y_persist.values, norm_factor=norm, index=te.index,
+                te.y_true.to_numpy(),
+                preds,
+                te.target_season.to_numpy(),
+                y_persist=persist_for_skill,
+                norm_factor=norm,
+                index=te.index,
             )
             l_df["Model"] = "LightGBM"
             l_df["Target"] = target
