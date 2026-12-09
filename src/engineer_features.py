@@ -1,4 +1,4 @@
-"""Physics + calendar with daylight-safe radiation imputation."""
+"""Physics + calendar with extractable daylight-safe radiation imputation."""
 import numpy as np
 import pandas as pd
 import holidays
@@ -14,6 +14,20 @@ def get_indian_season(month):
     if month in (3, 4, 5):  return 1
     if month in (6, 7, 8, 9): return 2
     return 3
+
+
+def impute_radiation_daylight_safe(series, night_mask, max_gap_hours=3):
+    """
+    - Nighttime NaN → 0.0.
+    - Daytime NaN → ffill only from daytime observations.
+    """
+    result = series.copy()
+    night_mask = pd.Series(night_mask, index=series.index).astype(bool)
+
+    result.loc[night_mask & result.isna()] = 0.0
+    day_series = result.where(~night_mask)
+    day_filled = day_series.ffill(limit=max_gap_hours)
+    return result.where(result.notna(), day_filled)
 
 
 def engineer_features():
@@ -42,25 +56,19 @@ def engineer_features():
     print("Weather imputation (daylight-safe)...")
     radiation = [c for c in df.columns if c.startswith("ghi_")] + NASA_RADIATION_COLS
     night_mask = df["all_hubs_dark"] == 1
-
     for col in radiation:
-        # Step 1: nighttime NaN → 0 (physical)
-        df.loc[night_mask & df[col].isna(), col] = 0.0
-        # Step 2: daytime NaN → ffill only from DAYTIME observations
-        day_series = df[col].where(~night_mask)  # night → NaN (don't use for ffill)
-        day_filled = day_series.ffill(limit=MAX_WEATHER_GAP_HOURS)
-        # Step 3: use day_filled ONLY where original is still NaN (daytime)
-        df[col] = df[col].where(df[col].notna(), day_filled)
+        df[col] = impute_radiation_daylight_safe(
+            df[col], night_mask, max_gap_hours=MAX_WEATHER_GAP_HOURS
+        )
 
     for col in ["T2M", "RH2M", "WS10M"]:
         df[col] = df[col].ffill(limit=MAX_WEATHER_GAP_HOURS)
-    # PRECTOTCORR: no ffill (accumulation)
+    # PRECTOTCORR: no ffill (accumulation variable)
 
     eps = 1e-5
     df["cloud_attenuation_ratio"] = (
         df["ALLSKY_SFC_SW_DWN"] / (df["CLRSKY_SFC_SW_DWN"] + eps)
     ).clip(0, 1.2)
-
     df["pv_temperature_proxy_c"] = (
         df["T2M"] + ((45.0 - 20.0) / 800.0) * df["ALLSKY_SFC_SW_DWN"] - 0.5 * df["WS10M"]
     )

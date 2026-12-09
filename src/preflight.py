@@ -50,35 +50,41 @@ def assert_identical_ablation(per_config_dfs):
     print(f"  ✓ Ablation: {len(per_config_dfs)} configs share rows/targets")
 
 
-def assert_decoder_boundary(ds, min_dec_idx, max_dec_idx=None, name="ds"):
-    """Verify TFT dataset's decoder time_idx range respects the boundary."""
+def assert_decoder_boundary(ds, min_dec_idx=None, max_dec_idx=None,
+                            expected_decoder_len=24, name="dataset"):
+    """Verify TFT decoder time boundaries via PyTorch Forecasting's decoded_index."""
     if len(ds) == 0:
-        raise ValueError(f"{name}: empty dataset")
+        raise ValueError(f"{name}: dataset contains zero sequences")
 
-    idx_df = ds.index
-    col = next((c for c in idx_df.columns
-                if "first_prediction" in c.lower() or c == "time_idx"), None)
+    decoded = ds.decoded_index
+    required_columns = {"time_idx_first_prediction", "time_idx_last"}
+    missing = required_columns - set(decoded.columns)
+    if missing:
+        raise ValueError(f"{name}: decoded_index missing columns {missing}")
 
-    if col is not None:
-        min_dec = int(idx_df[col].min())
-        max_dec = int(idx_df[col].max()) + 23  # worst-case last sample's decoder end
-    else:
-        # Fallback: sample one batch
-        x, _ = ds[0]
-        dec = x["decoder_time_idx"]
-        min_dec = int(dec.min())
-        max_dec = int(dec.max())
+    first_prediction = decoded["time_idx_first_prediction"].to_numpy(dtype=int)
+    last_idx = decoded["time_idx_last"].to_numpy(dtype=int)
 
-    if min_dec < min_dec_idx:
-        raise AssertionError(
-            f"{name}: decoder starts at {min_dec} < {min_dec_idx}"
+    decoder_len = last_idx - first_prediction + 1
+    if not (decoder_len == expected_decoder_len).all():
+        raise ValueError(
+            f"{name}: expected decoder length {expected_decoder_len}, "
+            f"got {sorted(set(decoder_len.tolist()))}"
         )
-    if max_dec_idx is not None and max_dec > max_dec_idx:
+
+    if min_dec_idx is not None and first_prediction.min() < min_dec_idx:
         raise AssertionError(
-            f"{name}: decoder ends at {max_dec} > {max_dec_idx}"
+            f"{name}: decoder starts at {int(first_prediction.min())} "
+            f"(min boundary {min_dec_idx})"
         )
-    print(f"  ✓ {name}: decoder [{min_dec}, {max_dec}] "
-          f"(min boundary {min_dec_idx})")
+    if max_dec_idx is not None and last_idx.max() > max_dec_idx:
+        raise AssertionError(
+            f"{name}: decoder ends at {int(last_idx.max())} "
+            f"(max boundary {max_dec_idx})"
+        )
+
+    print(f"  ✓ {name}: decoder [{int(first_prediction.min())}, {int(last_idx.max())}] "
+          f"(bounds: [{min_dec_idx}, {max_dec_idx if max_dec_idx is not None else '∞'}])")
 
 
 def preflight_dataframe(df, feature_cols, target_col):

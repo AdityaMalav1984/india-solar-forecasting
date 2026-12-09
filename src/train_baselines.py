@@ -1,4 +1,4 @@
-"""LightGBM baselines with strict preflight and correct normalization."""
+"""LightGBM + Persistence/Seasonal-Naive using shared NGI helpers."""
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
@@ -8,9 +8,10 @@ import matplotlib.pyplot as plt
 from src.config import PROCESSED_DIR, MODELS_DIR, RESULTS_DIR, TRAIN_END, VAL_END, RANDOM_SEED
 from src.evaluate import evaluate_by_regime
 from src.preflight import assert_splits_nonempty, assert_features_present
+from src.targets import make_origin_aligned_ngi_target, normalize_generation_mw_to_ngi
 
 HORIZONS = [1, 6, 24]
-TARGETS  = ["solar_ngi", "net_load_mw"]
+TARGETS = ["solar_ngi", "net_load_mw"]
 
 PAST_FEATURES = [
     "solar_ngi_lag_1", "solar_ngi_lag_2", "solar_ngi_lag_3",
@@ -29,7 +30,6 @@ ORACLE_FUTURE_FEATURES = [
     "hour_sin", "hour_cos", "doy_sin", "doy_cos",
     "indian_season", "is_sunday", "is_indian_holiday",
 ]
-# NOTE: solar_cap_proxy is intentionally NOT in future features (leakage)
 
 
 def prepare_horizon_data(df, target, h):
@@ -38,23 +38,22 @@ def prepare_horizon_data(df, target, h):
     data = pd.concat([X_past, X_future], axis=1)
 
     if target == "solar_ngi":
-        # Origin-aligned: numerator at t+h, denominator at t
-        data["y_true"] = (
-            df["solar_mw"].shift(-h) / (df["solar_cap_proxy"] + 1e-6)
-        ).clip(0, 1.05)
-        data["y_persist"] = (
-            df["solar_mw"] / (df["solar_cap_proxy"] + 1e-6)
-        ).clip(0, 1.05)
-        data["y_snaive"] = (
-            df["solar_mw"].shift(24 - h) / (df["solar_cap_proxy"] + 1e-6)
-        ).clip(0, 1.05)
+        data["y_true"] = make_origin_aligned_ngi_target(
+            df["solar_mw"], df["solar_cap_proxy"], h
+        )
+        data["y_persist"] = normalize_generation_mw_to_ngi(
+            df["solar_mw"], df["solar_cap_proxy"]
+        )
+        data["y_snaive"] = normalize_generation_mw_to_ngi(
+            df["solar_mw"].shift(24 - h), df["solar_cap_proxy"]
+        )
     else:
         data["y_true"]    = df[target].shift(-h)
         data["y_persist"] = df[target]
         data["y_snaive"]  = df[target].shift(24 - h)
 
     data["target_season"]   = df["indian_season"].shift(-h)
-    data["target_dark"]     = df["all_hubs_dark"].shift(-h)  # Physical zero constraint
+    data["target_dark"]     = df["all_hubs_dark"].shift(-h)
     data["target_time"]     = data.index + pd.Timedelta(hours=h)
     return data.dropna()
 
@@ -90,10 +89,8 @@ def run_baselines():
             tr, va, te = split_by_target_time(h_df)
             assert_splits_nonempty(tr, va, te)
 
-            # nRMSE normalization: mean(|training target|)
             norm = 1.0 if target == "solar_ngi" else float(tr["y_true"].abs().mean())
 
-            # Standalone baselines (no self-skill)
             for name, col in [("Persistence", "y_persist"), ("Seasonal_Naive", "y_snaive")]:
                 b = evaluate_by_regime(
                     te.y_true.values, te[col].values, te.target_season.values,
@@ -109,14 +106,12 @@ def run_baselines():
             )
             model.fit(
                 tr[feats], tr.y_true,
-                eval_set=[(va[feats], va.y_true)],
-                eval_metric="rmse",
+                eval_set=[(va[feats], va.y_true)], eval_metric="rmse",
                 callbacks=[lgb.early_stopping(50, verbose=False), lgb.log_evaluation(0)],
             )
             preds = model.predict(te[feats])
             if target == "solar_ngi":
                 preds = np.clip(preds, 0, 1.05)
-                # Physical zero constraint: use all_hubs_dark (not is_daylight)
                 preds = np.where(te.target_dark.values == 1, 0.0, preds)
 
             l_df = evaluate_by_regime(

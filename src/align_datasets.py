@@ -1,9 +1,10 @@
-"""Frequency-aware resampling with bounded sample-and-hold."""
+"""Frequency-aware resampling, duplicate resolution, bounded weather upsampling."""
 import pandas as pd
 import numpy as np
 from src.config import (
     RAW_DIR, PROCESSED_DIR,
     MIN_HOURLY_MINUTES_VALID, SOURCE_FREQ_HOURLY_THRESHOLD_MIN,
+    MAX_WEATHER_GAP_HOURS,
 )
 
 
@@ -59,20 +60,47 @@ def load_combined_file(path):
 
 
 def detect_source_frequency_minutes(df):
-    """Median gap between source timestamps, in minutes."""
     diffs = df.index.to_series().diff().dropna()
     if len(diffs) == 0:
         return 60.0
     return float(diffs.median().total_seconds() / 60.0)
 
 
+def resolve_duplicate_timestamps(df, source_name):
+    """
+    - No duplicates: sorted as-is.
+    - Identical / complementary NaN: combine first non-null per column.
+    - Conflicting non-null: raise ValueError.
+    """
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise TypeError(f"{source_name}: expected DatetimeIndex")
+    if not df.index.has_duplicates:
+        return df.sort_index()
+
+    duplicate_rows = df[df.index.duplicated(keep=False)]
+    unique_counts = duplicate_rows.groupby(level=0).nunique(dropna=True)
+    conflict_matrix = unique_counts > 1
+    conflicting_timestamps = conflict_matrix.any(axis=1)
+
+    if conflicting_timestamps.any():
+        examples = []
+        for ts in conflict_matrix.index[conflicting_timestamps][:10]:
+            cols = conflict_matrix.columns[conflict_matrix.loc[ts]].tolist()
+            examples.append({"timestamp": str(ts), "columns": cols})
+        raise ValueError(
+            f"{source_name}: conflicting duplicate timestamps. "
+            f"Examples: {examples}"
+        )
+
+    resolved = df.groupby(level=0, sort=True).first()
+    resolved.index.name = df.index.name
+    if resolved.index.has_duplicates:
+        raise AssertionError(f"{source_name}: duplicate timestamps remain")
+    return resolved
+
+
 def resample_to_hourly(df, freq_minutes):
-    """
-    Frequency-aware aggregation:
-      - Already hourly (>=45min): use directly.
-      - Sub-hourly: resample to 1-min, bounded ffill by source frequency, hourly mean.
-      - Require >= MIN_HOURLY_MINUTES_VALID valid 1-min bins per hour.
-    """
+    """Frequency-aware aggregation with coverage check for sub-hourly data."""
     out = pd.DataFrame(index=pd.date_range(
         df.index.min().floor("h"), df.index.max().ceil("h"), freq="h"
     ))
@@ -80,15 +108,11 @@ def resample_to_hourly(df, freq_minutes):
 
     for col in ["solar_mw", "wind_mw", "demand_mw"]:
         if freq_minutes >= SOURCE_FREQ_HOURLY_THRESHOLD_MIN:
-            # Already hourly — use values as-is (assume hour-beginning labels)
-            series = df[col].copy()
-            series = series.reindex(out.index, method=None)
-            # If timestamps don't align exactly to hours, snap
+            series = df[col].reindex(out.index)
             if series.isna().all():
                 series = df[col].resample("h").mean()
             out[col] = series
         else:
-            # Sub-hourly: 1-min last value, bounded ffill
             one_min = df[col].resample("1min").last()
             limit = max(1, int(round(freq_minutes)))
             one_min = one_min.ffill(limit=limit)
@@ -98,6 +122,21 @@ def resample_to_hourly(df, freq_minutes):
             out[col] = means
 
     return out.asfreq("h")
+
+
+def upsample_weather_to_15min(weather_ist):
+    """Upsample hourly weather to 15-min, bounded by MAX_WEATHER_GAP_HOURS."""
+    if not isinstance(weather_ist.index, pd.DatetimeIndex):
+        raise TypeError("Weather index must be a DatetimeIndex")
+    if weather_ist.index.tz is None:
+        raise ValueError("Weather timestamps must be timezone-aware")
+    if not weather_ist.index.is_monotonic_increasing:
+        raise ValueError("Weather timestamps must be sorted")
+    if weather_ist.index.has_duplicates:
+        raise ValueError("Weather timestamps contain duplicates")
+
+    limit_15min = MAX_WEATHER_GAP_HOURS * 4
+    return weather_ist.resample("15min").ffill(limit=limit_15min)
 
 
 def align_and_clean():
@@ -111,37 +150,20 @@ def align_and_clean():
         ftype = detect_file_type(p)
         df = load_combined_file(p) if ftype == "combined" else load_monthly_file(p)
         df = df.sort_values("timestamp").set_index("timestamp")
-
-        # Duplicate handling with conflict diagnostics
-        dupes = df.index.duplicated(keep=False)
-        if dupes.any():
-            conflicting = df[dupes].groupby(level=0).nunique().max(axis=1)
-            n_conflict = (conflicting > 1).sum()
-            print(f"  ⚠ {p.name}: {n_conflict}/{dupes.sum()//2} duplicated timestamps with conflicts")
-            df = df[~df.index.duplicated(keep="first")]
+        df = resolve_duplicate_timestamps(df, source_name=p.name)
 
         freq = detect_source_frequency_minutes(df)
         h = resample_to_hourly(df, freq)
         hourly_frames.append(h)
         valid = h.notna().any(axis=1).sum()
-        print(f"  [{ftype:8s}] {p.name}: freq≈{freq:.0f}min → "
-              f"{len(h)}h, {valid} valid")
+        print(f"  [{ftype:8s}] {p.name}: freq≈{freq:.0f}min → {len(h)}h, {valid} valid")
 
     hourly = pd.concat(hourly_frames).sort_index()
-
-    # Cross-file conflict check BEFORE deduplication
-    dupes = hourly.index.duplicated(keep=False)
-    if dupes.any():
-        conflict = hourly[dupes].groupby(level=0).nunique()
-        n_conflict = (conflict > 1).any(axis=1).sum()
-        if n_conflict > 0:
-            examples = list(conflict[(conflict > 1).any(axis=1)].index[:5])
-            print(f"  ⚠ {n_conflict} timestamps across files have conflicting values")
-            print(f"    First 5: {examples}")
-        hourly = hourly[~hourly.index.duplicated(keep="first")]
+    hourly = resolve_duplicate_timestamps(hourly, source_name="Cross-file Grid-India data")
     hourly = hourly.asfreq("h")
+    if hourly.index.has_duplicates:
+        raise AssertionError("Duplicate timestamps remain after resolution")
 
-    # Physical range checks
     for col in ["solar_mw", "wind_mw", "demand_mw"]:
         bad = (hourly[col] < -1.0) | (hourly[col] > 500000)
         if bad.any():
@@ -149,18 +171,14 @@ def align_and_clean():
             hourly.loc[bad, col] = np.nan
     hourly["solar_mw"] = hourly["solar_mw"].clip(lower=0.0)
 
-    # NO target imputation. NO ffill(limit=3) on targets. Missing = NaN.
-
-    # Merge weather (interval-aware via 15-min upsample)
     print("Merging weather...")
     weather = pd.read_parquet(PROCESSED_DIR / "nasa_power_weighted_utc.parquet")
     weather_ist = weather.tz_localize("UTC").tz_convert("Asia/Kolkata")
-    weather_15 = weather_ist.resample("15min").ffill(limit=4)
+    weather_15 = upsample_weather_to_15min(weather_ist)
     weather_hourly = weather_15.resample("h").mean()
     weather_hourly.index = weather_hourly.index.tz_localize(None)
 
     merged = hourly.join(weather_hourly, how="inner").asfreq("h")
-
     merged["net_load_mw"] = merged["demand_mw"] - merged["solar_mw"] - merged["wind_mw"]
 
     merged["solar_cap_proxy"] = (
@@ -172,12 +190,8 @@ def align_and_clean():
 
     out = PROCESSED_DIR / "aligned_grid_weather.parquet"
     merged.to_parquet(out)
-
     complete = merged[["solar_mw", "wind_mw", "demand_mw"]].notna().all(axis=1).sum()
-    print(f"\n✅ {out}")
-    print(f"   Shape: {merged.shape}")
-    print(f"   Complete-target: {complete}/{len(merged)}")
-    print(f"   Range: {merged.index.min()} → {merged.index.max()}")
+    print(f"\n✅ {out} | shape={merged.shape} | complete={complete}/{len(merged)}")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,4 @@
-"""
-TFT trained on raw solar_mw. Evaluated on origin-aligned NGI.
-- Group encoder pre-fitted on ALL segments (no unseen-group collapse).
-- solar_cap_proxy NOT in known features (leak prevention).
-- all_hubs_dark physical zero constraint applied at inference.
-- Decoder boundary preflight actually enforced.
-"""
+"""TFT trained on raw MW; origin-aligned NGI at evaluation. Shared NGI helper."""
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -25,6 +19,7 @@ from src.preflight import (
     assert_splits_nonempty, assert_no_future_proxy_leak,
     assert_decoder_boundary,
 )
+from src.targets import normalize_generation_mw_to_ngi
 
 TFT_DIR = MODELS_DIR / "tft"
 TFT_DIR.mkdir(parents=True, exist_ok=True)
@@ -32,7 +27,7 @@ TFT_DIR.mkdir(parents=True, exist_ok=True)
 ENCODER_LEN = 72
 PRED_LEN = 24
 QUANTILES = [0.1, 0.5, 0.9]
-TARGET = "solar_mw"  # Raw MW (matches evaluation via origin-aligned NGI)
+TARGET = "solar_mw"
 MIN_SEGMENT_LEN = ENCODER_LEN + PRED_LEN + 10
 
 
@@ -58,7 +53,6 @@ def prepare_df(df):
     for c in ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]:
         df[c] = df[c].astype(int).astype(str)
 
-    # Report segment distribution
     tr_end = pd.Timestamp(TRAIN_END); va_end = pd.Timestamp(VAL_END)
     train_segs = set(df.loc[df.timestamp <= tr_end, "group_id"])
     val_segs   = set(df.loc[(df.timestamp > tr_end) & (df.timestamp <= va_end), "group_id"])
@@ -75,6 +69,7 @@ def build_dataloaders(df):
     val_end   = pd.Timestamp(VAL_END)
     tr_cut = int(df.loc[df.timestamp <= train_end, "time_idx"].max())
     va_cut = int(df.loc[df.timestamp <= val_end, "time_idx"].max())
+    max_idx = int(df["time_idx"].max())
 
     known_real = [
         "time_idx", "ALLSKY_SFC_SW_DWN", "CLRSKY_SFC_SW_DWN", "ALLSKY_KT",
@@ -90,19 +85,22 @@ def build_dataloaders(df):
     known_cat = ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]
     unk_real  = [TARGET, "solar_ngi", "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h"]
 
-    # Pre-fit on ALL groups in full df so validation/test segments have unique IDs
     group_encoder = NaNLabelEncoder(add_nan=True).fit(df["group_id"].unique())
     static_encoder = NaNLabelEncoder(add_nan=True).fit(["india"])
 
-    # Internal name for group encoder is "__group_id__group_id"
     cat_encoders = {
         "__group_id__group_id": group_encoder,
         "static_group": static_encoder,
     }
 
-    train_df = df[df.time_idx <= tr_cut].copy()
-    val_df   = df[df.time_idx <= va_cut].copy()
-    test_df  = df.copy()
+    train_target_rows = df[df.timestamp <= train_end].copy()
+    val_target_rows = df[(df.timestamp > train_end) & (df.timestamp <= val_end)].copy()
+    test_target_rows = df[df.timestamp > val_end].copy()
+    assert_splits_nonempty(train_target_rows, val_target_rows, test_target_rows)
+
+    train_df = train_target_rows.copy()
+    val_df = df[df.timestamp <= val_end].copy()
+    test_df = df.copy()
 
     train_ds = TimeSeriesDataSet(
         train_df, time_idx="time_idx", target=TARGET, group_ids=["group_id"],
@@ -126,9 +124,12 @@ def build_dataloaders(df):
         min_prediction_idx=va_cut + 1,
     )
 
-    assert_splits_nonempty(train_df, val_df, test_df)
-    assert_decoder_boundary(val_ds, min_dec_idx=tr_cut + 1, name="val_ds")
-    assert_decoder_boundary(test_ds, min_dec_idx=va_cut + 1, name="test_ds")
+    assert_decoder_boundary(train_ds, max_dec_idx=tr_cut,
+                            expected_decoder_len=PRED_LEN, name="train_ds")
+    assert_decoder_boundary(val_ds, min_dec_idx=tr_cut + 1, max_dec_idx=va_cut,
+                            expected_decoder_len=PRED_LEN, name="val_ds")
+    assert_decoder_boundary(test_ds, min_dec_idx=va_cut + 1, max_dec_idx=max_idx,
+                            expected_decoder_len=PRED_LEN, name="test_ds")
 
     tl = train_ds.to_dataloader(train=True,  batch_size=128, num_workers=0)
     vl = val_ds.to_dataloader(  train=False, batch_size=256, num_workers=0)
@@ -163,52 +164,60 @@ def run_single_seed(seed, df, max_epochs=15):
     print(f"Evaluating seed {seed}...")
     best = TemporalFusionTransformer.load_from_checkpoint(ckpt.best_model_path)
     raw = best.predict(sl, mode="quantiles", return_y=True)
-    q_mw = raw.output.cpu().numpy()  # (N, PRED_LEN, 3) — MW space
-    y_mw = raw.y[0].cpu().numpy()    # (N, PRED_LEN)     — MW space
+    q_mw = raw.output.cpu().numpy()
+    y_mw = raw.y[0].cpu().numpy()
 
     raw_out = best.predict(sl, mode="raw", return_x=True)
     decoder_time_idx = raw_out.x["decoder_time_idx"].cpu().numpy()
 
-    ts_to_timestamp = dict(zip(df["time_idx"], df["timestamp"]))
-    ts_to_capproxy  = dict(zip(df["time_idx"], df["solar_cap_proxy"]))
-    ts_to_dark      = dict(zip(df["time_idx"], df["all_hubs_dark"]))
+    lookup = df.set_index("time_idx").copy()
+    if not lookup.index.is_unique:
+        raise ValueError("time_idx must be unique for TFT evaluation")
+
+    decoder_idx = decoder_time_idx.astype(np.int64)
+    if decoder_idx.ndim != 2:
+        raise ValueError(f"Unexpected decoder_time_idx shape: {decoder_idx.shape}")
+    if decoder_idx.shape[1] != PRED_LEN:
+        raise ValueError(
+            f"Expected decoder length {PRED_LEN}, got {decoder_idx.shape[1]}"
+        )
+
+    encoder_end_idx = decoder_idx[:, 0] - 1
+    cap_origin = lookup["solar_cap_proxy"].reindex(encoder_end_idx).to_numpy(dtype=float)
+
+    dark_lookup = lookup["all_hubs_dark"].reindex(decoder_idx.reshape(-1))
+    if dark_lookup.isna().any():
+        raise ValueError("Some decoder timestamps have no all_hubs_dark mapping")
+    dark_matrix = dark_lookup.to_numpy(dtype=int).reshape(decoder_idx.shape)
+
+    timestamp_lookup = lookup["timestamp"]
 
     rows = []
     for h in (1, 6, 24):
         i = h - 1
-        encoder_end_idx = decoder_time_idx[:, 0] - 1
-        decoder_idx = decoder_time_idx[:, i]
-
-        cap_origin = np.array([ts_to_capproxy.get(idx, np.nan) for idx in encoder_end_idx])
-        dark_at_target = np.array([ts_to_dark.get(idx, 0) for idx in decoder_idx])
         valid = np.isfinite(cap_origin) & (cap_origin > 0)
-
         if valid.sum() == 0:
-            print(f"  ⚠ {h}h: 0 valid windows")
-            continue
+            raise ValueError(f"No valid TFT evaluation windows for horizon {h}")
 
-        yt_mw  = y_mw[valid, i].copy()
+        yt_mw = y_mw[valid, i].copy()  # Actual: unchanged
         p10_mw = q_mw[valid, i, 0].copy()
         p50_mw = q_mw[valid, i, 1].copy()
         p90_mw = q_mw[valid, i, 2].copy()
 
-        # all_hubs_dark physical constraint (same as LightGBM/ablation)
-        dark_v = dark_at_target[valid]
-        yt_mw  = np.where(dark_v == 1, 0.0, yt_mw)
+        dark_v = dark_matrix[valid, i]
         p10_mw = np.where(dark_v == 1, 0.0, p10_mw)
         p50_mw = np.where(dark_v == 1, 0.0, p50_mw)
         p90_mw = np.where(dark_v == 1, 0.0, p90_mw)
 
-        # Origin-aligned NGI: divide by capacity proxy at forecast origin
         cap_o = cap_origin[valid]
-        yt_ngi  = np.clip(yt_mw  / cap_o, 0, 1.05)
-        p10_ngi = np.clip(p10_mw / cap_o, 0, 1.05)
-        p50_ngi = np.clip(p50_mw / cap_o, 0, 1.05)
-        p90_ngi = np.clip(p90_mw / cap_o, 0, 1.05)
 
-        eval_times = pd.DatetimeIndex([
-            ts_to_timestamp[idx] for idx, v in zip(decoder_idx, valid) if v
-        ])
+        yt_ngi  = normalize_generation_mw_to_ngi(yt_mw, cap_o)
+        p10_ngi = normalize_generation_mw_to_ngi(p10_mw, cap_o)
+        p50_ngi = normalize_generation_mw_to_ngi(p50_mw, cap_o)
+        p90_ngi = normalize_generation_mw_to_ngi(p90_mw, cap_o)
+
+        eval_indices = decoder_idx[valid, i]
+        eval_times = pd.DatetimeIndex(timestamp_lookup.reindex(eval_indices).to_numpy())
 
         m = compute_metrics(yt_ngi, p50_ngi, norm_factor=1.0, index=eval_times)
         qm = compute_quantile_metrics(yt_ngi, p10_ngi, p50_ngi, p90_ngi)

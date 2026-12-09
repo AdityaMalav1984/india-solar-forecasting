@@ -1,10 +1,11 @@
-"""Ablation with identical rows (union dropna) and correct constraints."""
+"""Ablation using shared NGI helpers and identical rows across A/B/C."""
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
 from src.config import PROCESSED_DIR, RESULTS_DIR, TRAIN_END, VAL_END, RANDOM_SEED
 from src.evaluate import compute_metrics
 from src.preflight import assert_splits_nonempty, assert_identical_ablation
+from src.targets import make_origin_aligned_ngi_target, normalize_generation_mw_to_ngi
 
 HORIZONS = [1, 6, 24]
 TARGET = "solar_ngi"
@@ -45,12 +46,12 @@ def run_ablation():
         all_fut  = sorted({f for c in CONFIGS.values() for f in c["future"]})
 
         base = pd.DataFrame(index=df.index)
-        base["y_true"] = (
-            df["solar_mw"].shift(-h) / (df["solar_cap_proxy"] + 1e-6)
-        ).clip(0, 1.05)
-        base["y_persist"] = (
-            df["solar_mw"] / (df["solar_cap_proxy"] + 1e-6)
-        ).clip(0, 1.05)
+        base["y_true"] = make_origin_aligned_ngi_target(
+            df["solar_mw"], df["solar_cap_proxy"], h
+        )
+        base["y_persist"] = normalize_generation_mw_to_ngi(
+            df["solar_mw"], df["solar_cap_proxy"]
+        )
         base["target_dark"] = df["all_hubs_dark"].shift(-h)
         base["target_time"] = base.index + pd.Timedelta(hours=h)
         for f in all_past: base[f] = df[f]
@@ -81,7 +82,6 @@ def run_ablation():
             )
             p = model.predict(te[fc])
             p = np.clip(p, 0, 1.05)
-            # Physical zero constraint uses all_hubs_dark
             p = np.where(te.target_dark.values == 1, 0.0, p)
 
             m = compute_metrics(te.y_true.values, p, te.y_persist.values,
