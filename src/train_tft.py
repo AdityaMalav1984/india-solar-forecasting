@@ -19,7 +19,7 @@ from src.preflight import (
     assert_decoder_boundary,
 )
 from src.targets import normalize_generation_mw_to_ngi
-
+from pytorch_forecasting.data.encoders import NaNLabelEncoder, EncoderNormalizer
 TFT_DIR = MODELS_DIR / "tft"
 TFT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -100,11 +100,7 @@ def build_dataloaders(df):
     # TorchNormalizer with pinned center/scale replaces GroupNormalizer
     # because we have only one normalization group.
     # ----------------------------------------------------------------
-    train_solar = df.loc[df.timestamp <= train_end, "solar_mw"]
-    t_mean = float(train_solar.mean())
-    t_std  = float(train_solar.std())
-    if not np.isfinite(t_std) or t_std <= 0:
-        t_std = 1.0
+
     target_norm = TorchNormalizer(center=t_mean, scale=t_std, transformation=None)
     print(f"  - Target normalizer: mean={t_mean:.2f}, std={t_std:.2f} (train only)")
 
