@@ -8,8 +8,7 @@ import torch
 import lightning.pytorch as pl
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_forecasting import TimeSeriesDataSet, TemporalFusionTransformer
-from pytorch_forecasting.data import GroupNormalizer
-from pytorch_forecasting.data.encoders import NaNLabelEncoder
+from pytorch_forecasting.data.encoders import NaNLabelEncoder, TorchNormalizer
 from pytorch_forecasting.metrics import QuantileLoss
 import matplotlib.pyplot as plt
 
@@ -49,7 +48,6 @@ def prepare_df(df):
     print(f"  - Kept {len(valid)} segments (>= {MIN_SEGMENT_LEN}h)")
 
     df["group_id"] = "seg_" + df["segment_id"].astype(str)
-    df["static_group"] = "india"
     df = df.drop(columns=["segment_id"])
 
     df["timestamp"] = df.index
@@ -90,49 +88,70 @@ def build_dataloaders(df):
     known_cat = ["indian_season", "is_sunday", "is_indian_holiday", "is_daylight"]
     unk_real  = [TARGET, "solar_ngi", "solar_ramp_1h", "solar_ramp_3h", "kt_volatility_6h"]
 
-    # ----------------------------------------------------------------------
-    # Encoders.
-    # NaNLabelEncoder.fit() requires array-like input (.dtype attribute).
-    # Use df[...].unique() (ndarray) instead of a bare Python list.
-    # ----------------------------------------------------------------------
-    group_encoder  = NaNLabelEncoder(add_nan=True).fit(df["group_id"].unique())
-    static_encoder = NaNLabelEncoder(add_nan=True).fit(df["static_group"].unique())
+    # ----------------------------------------------------------------
+    # Encoder fit on ALL segments (train + val + test).
+    # Fit on ndarray (not list) — NaNLabelEncoder.fit() requires .dtype.
+    # ----------------------------------------------------------------
+    group_encoder = NaNLabelEncoder(add_nan=True).fit(df["group_id"].unique())
+    cat_encoders = {"__group_id__group_id": group_encoder}
 
-    cat_encoders = {
-        "__group_id__group_id": group_encoder,
-        "static_group": static_encoder,
-    }
+    # ----------------------------------------------------------------
+    # Target normalization: train-only stats (no val/test leakage).
+    # TorchNormalizer with pinned center/scale replaces GroupNormalizer
+    # because we have only one normalization group.
+    # ----------------------------------------------------------------
+    train_solar = df.loc[df.timestamp <= train_end, "solar_mw"]
+    t_mean = float(train_solar.mean())
+    t_std  = float(train_solar.std())
+    if not np.isfinite(t_std) or t_std <= 0:
+        t_std = 1.0
+    target_norm = TorchNormalizer(center=t_mean, scale=t_std, transformation=None)
+    print(f"  - Target normalizer: mean={t_mean:.2f}, std={t_std:.2f} (train only)")
 
-    train_target_rows = df[df.timestamp <= train_end].copy()
-    val_target_rows = df[(df.timestamp > train_end) & (df.timestamp <= val_end)].copy()
-    test_target_rows = df[df.timestamp > val_end].copy()
-    assert_splits_nonempty(train_target_rows, val_target_rows, test_target_rows)
+    # Split sanity check (target rows, not context rows)
+    assert_splits_nonempty(
+        df[df.timestamp <= train_end],
+        df[(df.timestamp > train_end) & (df.timestamp <= val_end)],
+        df[df.timestamp > val_end],
+    )
 
-    train_df = train_target_rows.copy()
-    val_df = df[df.timestamp <= val_end].copy()
-    test_df = df.copy()
-
+    # ----------------------------------------------------------------
+    # Build ALL datasets from full df.
+    # Split boundaries enforced via min/max_prediction_idx so that:
+    #   - encoder fits on every segment (no unseen-group KeyError)
+    #   - decoder start/end stay inside the intended period
+    #   - encoder lookback reaches back into preceding period as context
+    #
+    # max_prediction_idx is the maximum *first prediction* index.
+    # Decoder end = first_prediction + PRED_LEN - 1, so:
+    #   max_prediction_idx = period_end - PRED_LEN + 1
+    # keeps the decoder strictly inside the period.
+    # ----------------------------------------------------------------
     train_ds = TimeSeriesDataSet(
-        train_df, time_idx="time_idx", target=TARGET, group_ids=["group_id"],
+        df,
+        time_idx="time_idx", target=TARGET, group_ids=["group_id"],
         min_encoder_length=ENCODER_LEN, max_encoder_length=ENCODER_LEN,
         min_prediction_length=PRED_LEN, max_prediction_length=PRED_LEN,
-        static_categoricals=["static_group"],          # <-- required for GroupNormalizer
+        min_prediction_idx=0,
+        max_prediction_idx=tr_cut - PRED_LEN + 1,
         time_varying_known_categoricals=known_cat,
         time_varying_known_reals=known_real,
         time_varying_unknown_reals=unk_real,
-        target_normalizer=GroupNormalizer(groups=["static_group"], transformation=None),
+        target_normalizer=target_norm,
         categorical_encoders=cat_encoders,
         add_relative_time_idx=True, add_target_scales=True, add_encoder_length=True,
         allow_missing_timesteps=False,
     )
 
     val_ds = TimeSeriesDataSet.from_dataset(
-        train_ds, val_df, predict=False, stop_randomization=True,
+        train_ds, df, predict=False, stop_randomization=True,
         min_prediction_idx=tr_cut + 1,
+        max_prediction_idx=va_cut - PRED_LEN + 1,
     )
     test_ds = TimeSeriesDataSet.from_dataset(
-        train_ds, test_df, predict=False, stop_randomization=True,
+        train_ds, df, predict=False, stop_randomization=True,
         min_prediction_idx=va_cut + 1,
+        max_prediction_idx=max_idx,
     )
 
     assert_decoder_boundary(train_ds, max_dec_idx=tr_cut,
@@ -182,7 +201,6 @@ def run_single_seed(seed, df, max_epochs=15):
     decoder_time_idx = raw_out.x["decoder_time_idx"].cpu().numpy()
     decoder_idx = decoder_time_idx.astype(np.int64)
 
-    # Defensive shape checks
     if decoder_idx.ndim != 2:
         raise ValueError(f"Unexpected decoder_time_idx shape: {decoder_idx.shape}")
     if decoder_idx.shape[1] != PRED_LEN:
@@ -196,8 +214,8 @@ def run_single_seed(seed, df, max_epochs=15):
         )
     if q_mw.shape[1] != PRED_LEN or y_mw.shape[1] != PRED_LEN:
         raise ValueError(
-            f"Predictions have wrong PRED_LEN: "
-            f"q_mw={q_mw.shape}, y_mw={y_mw.shape}, expected {PRED_LEN}"
+            f"Wrong PRED_LEN: q_mw={q_mw.shape}, y_mw={y_mw.shape}, "
+            f"expected {PRED_LEN}"
         )
     if q_mw.shape[2] != len(QUANTILES):
         raise ValueError(
@@ -227,9 +245,9 @@ def run_single_seed(seed, df, max_epochs=15):
         i = h - 1
         valid = valid_cap.copy()
         if valid.sum() == 0:
-            raise ValueError(f"No valid TFT evaluation windows for horizon {h}")
+            raise ValueError(f"No valid TFT windows for horizon {h}")
 
-        yt_mw = y_mw[valid, i].copy()  # actual unchanged
+        yt_mw = y_mw[valid, i].copy()
         p10_mw = q_mw[valid, i, 0].copy()
         p50_mw = q_mw[valid, i, 1].copy()
         p90_mw = q_mw[valid, i, 2].copy()
