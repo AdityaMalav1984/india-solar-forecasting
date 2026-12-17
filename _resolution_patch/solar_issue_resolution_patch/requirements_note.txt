@@ -1,0 +1,1 @@
+Use the same Python 3.12 environment and package versions already used to reproduce the repository TFT run. This patch imports the project's current PyTorch Forecasting / Lightning code and does not pin or change dependencies.

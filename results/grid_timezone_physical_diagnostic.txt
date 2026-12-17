@@ -1,0 +1,36 @@
+GRID-INDIA TIMESTAMP PHYSICAL-CONSISTENCY DIAGNOSTIC
+====================================================
+Input: C:\Users\Lenovo\Desktop\india-solar-forecasting\data\processed\model_ready_dataset.parquet
+Rows: 33,427
+Timestamp range: 2021-09-01 05:00:00 to 2025-06-24 23:00:00
+Index timezone metadata: None (naive)
+
+A. Solar-generation wall-clock profile
+Mean solar generation peaks at hour 12:00 in the stored timestamp labels.
+Six highest mean-generation hours: 12:00, 11:00, 13:00, 10:00, 14:00, 09:00
+Interpretation: a midday peak is consistent with IST-labelled local time; a peak near 06:00-08:00 is more consistent with UTC-labelled timestamps for an India-wide fleet.
+This is a physical plausibility check, not an authoritative timezone declaration.
+
+B. Solar generation vs NASA POWER irradiance under candidate alignments
+For each candidate, compare Grid value at wall-clock t with weather at t + offset.
+  offset 0h: Grid timestamp interpreted as IST (current pipeline assumption).
+  offset +5.5h: Grid timestamp interpreted as UTC, then mapped to IST.
+  offset -5.5h: diagnostic opposite-shift control.
+
+ALLSKY_SFC_SW_DWN:
+  offset -5.5h | N=18,982 | Pearson r=-0.2924 | Spearman r=-0.1096
+  offset +0.0h | N=19,147 | Pearson r=0.9086 | Spearman r=0.9269
+  offset +5.5h | N=18,114 | Pearson r=-0.2849 | Spearman r=-0.1457
+  Highest Spearman alignment: +0.0h (r=0.9269)
+
+CLRSKY_SFC_SW_DWN:
+  offset -5.5h | N=19,055 | Pearson r=-0.3127 | Spearman r=-0.1211
+  offset +0.0h | N=19,185 | Pearson r=0.8856 | Spearman r=0.9026
+  offset +5.5h | N=18,187 | Pearson r=-0.2928 | Spearman r=-0.1431
+  Highest Spearman alignment: +0.0h (r=0.9026)
+
+C. Decision rule and limitation
+If the stored solar profile peaks around 10:00-14:00 and the strongest irradiance alignment is 0h, the physical evidence supports (but does not prove) the IST interpretation.
+If the profile peaks around 05:00-09:00 and +5.5h alignment is strongest, the UTC interpretation deserves investigation.
+A source workbook with timezone-naive cells cannot itself establish the timezone. Final documentary confirmation must come from the data provider or the original PI export configuration.
+No timestamps were shifted, localized, or rewritten by this script.

@@ -1,0 +1,7 @@
+Target,Horizon_h,N_test,N_features,first_origin,last_origin,model_file
+solar_ngi,1,3999,37,2024-12-31 23:00:00,2025-06-24 22:00:00,lgbm_solar_ngi_h1.txt
+solar_ngi,6,3967,37,2024-12-31 18:00:00,2025-06-24 17:00:00,lgbm_solar_ngi_h6.txt
+solar_ngi,24,4003,37,2024-12-31 00:00:00,2025-06-23 23:00:00,lgbm_solar_ngi_h24.txt
+net_load_mw,1,3999,37,2024-12-31 23:00:00,2025-06-24 22:00:00,lgbm_net_load_mw_h1.txt
+net_load_mw,6,3967,37,2024-12-31 18:00:00,2025-06-24 17:00:00,lgbm_net_load_mw_h6.txt
+net_load_mw,24,4003,37,2024-12-31 00:00:00,2025-06-23 23:00:00,lgbm_net_load_mw_h24.txt
